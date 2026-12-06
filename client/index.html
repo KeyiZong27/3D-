@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>3D 法术竞技场</title>
+  <link rel="stylesheet" href="/client/style.css">
+  <script type="importmap">
+    { "imports": {
+      "three": "/vendor/three/three.module.js",
+      "three/addons/": "/vendor/three-addons/",
+      "@dgreenheck/three-pinata": "/vendor/three-pinata/three-pinata.es.js"
+    } }
+  </script>
+</head>
+<body>
+  <canvas id="view"></canvas>
+
+  <div id="hud" hidden>
+    <div id="hud-time"></div>
+    <div id="plates"></div>
+    <div id="crosshair"></div>
+    <div id="hud-status"></div>
+    <div id="hud-bar">
+      <div id="abilities"></div>
+      <div id="vitals">
+        <div class="vital hp"><div class="fill" id="me-hp"></div><b id="me-hp-n"></b></div>
+        <div class="vital mp"><div class="fill" id="me-mp"></div><b id="me-mp-n"></b></div>
+        <div class="vital bal"><div class="fill" id="me-bal"></div><b id="me-bal-n"></b></div>
+      </div>
+    </div>
+    <div id="hud-banner"></div>
+    <div id="hud-loadouts" hidden></div>
+    <div id="hud-lock" hidden>点击画面锁定鼠标（Esc 释放，方向键也可转视角）</div>
+    <div id="hud-result" hidden>
+      <div id="result-text"></div>
+      <div class="buttons">
+        <button id="again">再来一局</button>
+        <button id="reselect">重新选装</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="lobby">
+    <div class="panel">
+      <h1>3D 法术竞技场 <small id="conn">连接中…</small></h1>
+      <p id="lan-hint"></p>
+      <p id="fracture-status"></p>
+
+      <div id="slots"></div>
+      <p id="role"></p>
+
+      <label class="row">昵称 <input id="name" maxlength="16" autocomplete="off"></label>
+
+      <h2>模式 <small id="mode-note"></small></h2>
+      <div id="modes" class="chips"></div>
+
+      <h2>场地</h2>
+      <div id="stages" class="chips"></div>
+
+      <h2>主动技能 <small>选 2 个（先选的在 Q，后选的在 E）</small></h2>
+      <div id="actives" class="chips"></div>
+
+      <h2>被动技能 <small>选 1 个</small></h2>
+      <div id="passives" class="chips"></div>
+
+      <button id="ready" disabled>准备</button>
+      <p class="help">空位由电脑补上。WASD 移动 · Shift 奔跑 · 双击 Shift 冲刺 · 鼠标瞄准 · 左键近战 · 右键格挡 · 空格跳 · Q / E 技能 · 按住 R 治疗</p>
+    </div>
+  </div>
+
+  <script type="module" src="/client/main.js"></script>
+</body>
+</html>
