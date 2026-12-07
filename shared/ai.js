@@ -186,7 +186,7 @@ export class Bot {
     const stairs = this.stairRoute(foe);
     if (stairs) want.move = stairs;
     if (this.threatened(foe, dist) && !me.broken && me.balance > CONFIG.balanceToReraise) {
-      want.btn = BTN.BLOCK;
+      want.btn = BTN.BLOCK | (want.btn & BTN.HEAL);
       want.tap = 0;
     }
     return this.drive(want);
@@ -227,9 +227,23 @@ export class Bot {
         this.wobbleAt = match.tick;
         this.wobble = { x: (this.rand() - 0.5) * 0.9, z: (this.rand() - 0.5) * 0.9 };
       }
-      want.look = { x: foe.x + foe.vx * lead + this.wobble.x, y: foe.y + BODY.chest, z: foe.z + foe.vz * lead + this.wobble.z };
-      if (this.aimError(want.look) < 0.06) want.tap = SKILL(this.slotOf('bolt'));
+      want.look = { x: foe.x + foe.vx * lead + this.wobble.x, y: chestOf(foe).y, z: foe.z + foe.vz * lead + this.wobble.z };
+      if (this.aimError(want.look) < 0.06 && this.lineClear(want.look)) want.tap = SKILL(this.slotOf('bolt'));
     }
+  }
+
+  // Bolts hit anyone, so hold fire while a teammate stands in the line of the shot.
+  lineClear(point) {
+    const { match, me } = this;
+    const dx = point.x - me.x;
+    const dz = point.z - me.z;
+    const len = Math.hypot(dx, dz) || 1;
+    return match.players.every((o) => {
+      if (o === me || o.team !== me.team || o.hp <= 0) return true;
+      const along = ((o.x - me.x) * dx + (o.z - me.z) * dz) / len;
+      const aside = Math.abs((o.x - me.x) * dz - (o.z - me.z) * dx) / len;
+      return along < 0 || along > len || aside > 0.8;
+    });
   }
 
   // Drop one ball either side of the enemy, let the pair charge, and trigger while they stand between.
@@ -242,8 +256,10 @@ export class Bot {
     if (balls.length === 2) {
       const mid = { x: (balls[0].x + balls[1].x) / 2, z: (balls[0].z + balls[1].z) / 2 };
       const seconds = (match.tick - mag.chargeStart) / TICK_RATE;
-      const inside = Math.hypot(foe.x - mid.x, foe.z - mid.z) < magnetPower(seconds).radius * 0.8;
-      if ((inside && seconds > 1.2) || seconds > 10) want.tap = SKILL(this.slotOf('magnet'));
+      const within = (who, factor) => Math.hypot(who.x - mid.x, who.z - mid.z) < magnetPower(seconds).radius * factor;
+      // The blast spares nobody, so hold it while the bot or a teammate stands too close.
+      const safe = match.players.every((o) => o.team !== me.team || o.hp <= 0 || !within(o, 1.3));
+      if (safe && ((within(foe, 0.8) && seconds > 1.2) || seconds > 10)) want.tap = SKILL(this.slotOf('magnet'));
       return false;
     }
     if (!sees || dist < 3 || dist > 13 || me.mp < cfg.cost * 2 + 10) return false;
@@ -318,7 +334,6 @@ export class Bot {
       threat = Math.sin(foe.yaw) * (me.x - foe.x) + Math.cos(foe.yaw) * (me.z - foe.z) > 0;
     }
     for (const bolt of match.bolts) {
-      if (match.players[bolt.owner].team === me.team) continue;
       const dx = me.x - bolt.x;
       const dz = me.z - bolt.z;
       const range = Math.hypot(dx, dz);

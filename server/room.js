@@ -3,15 +3,21 @@ import { validateLoadout, BOT_LOADOUTS } from '../shared/skills.js';
 import { STAGES, DEFAULT_STAGE } from '../shared/stages.js';
 import { Match } from '../shared/sim.js';
 import { Bot } from '../shared/ai.js';
+import { SKINS, DEFAULT_SKIN, isSkin } from '../shared/characters.js';
 
 const MAX_NAME = 16;
+const cleanName = (value) => (typeof value === 'string' ? value.trim().slice(0, MAX_NAME) : '');
 // Seating order per mode. In 2v2 the second human sits on the other team.
 const MODES = { '1v1': [0, 1], '2v2': [0, 2, 1, 3] };
+// Computer fighters wear a fixed look per seat, so a match does not look like four clones.
+const SKIN_IDS = Object.keys(SKINS);
+const botSkin = (slot) => SKIN_IDS[(slot + 1) % SKIN_IDS.length];
 
-// One lobby + match for everyone connected to this server. Humans take fighter seats in
+// One lobby + match for everyone in the room. Humans take fighter seats in
 // join order, later ones spectate; every empty seat is played by the computer.
 export class Room {
-  constructor() {
+  constructor(code = '') {
+    this.code = code;
     this.clients = new Map();
     this.mode = '1v1';
     this.slots = [null, null];
@@ -22,9 +28,10 @@ export class Room {
     this.nextId = 1;
   }
 
-  join(send) {
-    const client = { id: this.nextId++, name: '', slot: -1, loadout: null, ready: false, send };
-    client.name = `玩家${client.id}`;
+  // `profile` carries what the player already chose before entering (name, look, loadout).
+  // An empty name means "not chosen": clients show "Player <id>" in their own language.
+  join(send, profile = {}) {
+    const client = { id: this.nextId++, name: profile.name || '', slot: -1, loadout: profile.loadout ?? null, skin: profile.skin ?? DEFAULT_SKIN, ready: false, send };
     this.clients.set(client.id, client);
     if (this.phase === 'lobby') this.fillSlots();
     client.send({ t: 'welcome', id: client.id });
@@ -68,7 +75,7 @@ export class Room {
     const seated = client.slot >= 0;
     switch (msg.t) {
       case 'name': {
-        const name = typeof msg.name === 'string' ? msg.name.trim().slice(0, MAX_NAME) : '';
+        const name = cleanName(msg.name);
         if (name) client.name = name;
         this.broadcastLobby();
         break;
@@ -95,6 +102,12 @@ export class Room {
         // Spectators may pick too, so they are set up when they get a seat.
         if (!client.ready) {
           client.loadout = validateLoadout(msg.loadout);
+          this.broadcastLobby();
+        }
+        break;
+      case 'skin':
+        if (!client.ready && isSkin(msg.id)) {
+          client.skin = msg.id;
           this.broadcastLobby();
         }
         break;
@@ -148,7 +161,11 @@ export class Room {
   }
 
   startMessage() {
-    return { t: 'start', ...this.match.fullState(), names: this.slots.map((c, slot) => c?.name ?? `电脑${slot + 1}`) };
+    return {
+      t: 'start',
+      ...this.match.fullState(),
+      skins: this.slots.map((c, slot) => c?.skin ?? botSkin(slot)),
+    };
   }
 
   toLobby() {
@@ -181,14 +198,114 @@ export class Room {
       slot,
       team: slot < this.slots.length / 2 ? 0 : 1,
       bot: !c,
-      name: c?.name ?? `电脑${slot + 1}`,
+      // `number` is what a nameless seat is called by: the player's number, or the seat for a computer.
+      name: c?.name ?? '',
+      number: c ? c.id : slot + 1,
       ready: c?.ready ?? true,
       loadout: c ? c.loadout : BOT_LOADOUTS[slot % BOT_LOADOUTS.length],
+      skin: c ? c.skin : botSkin(slot),
     }));
     const spectators = [...this.clients.values()].filter((c) => c.slot < 0).length;
     const host = this.host();
     for (const c of this.clients.values()) {
-      c.send({ t: 'lobby', phase: this.phase, mode: this.mode, stage: this.stageId, players, spectators, you: { id: c.id, slot: c.slot, host: c === host } });
+      c.send({ t: 'lobby', room: this.code, phase: this.phase, mode: this.mode, stage: this.stageId, players, spectators, you: { id: c.id, slot: c.slot, host: c === host } });
     }
+  }
+}
+
+const LIST_EVERY_TICKS = 60;
+
+// Everyone connected to the server. Outside a room a visitor sees the list of rooms and can
+// open or join one; inside, the room handles them. A room disappears when its last human leaves.
+export class Hall {
+  constructor() {
+    this.rooms = new Map();
+    this.visitors = new Set();
+    this.listed = '[]';
+    this.ticks = 0;
+  }
+
+  connect(send) {
+    const visitor = { send, name: '', skin: DEFAULT_SKIN, loadout: null, room: null, client: null };
+    this.visitors.add(visitor);
+    send({ t: 'rooms', rooms: this.summary() });
+    return visitor;
+  }
+
+  disconnect(visitor) {
+    this.exit(visitor);
+    this.visitors.delete(visitor);
+    this.announce();
+  }
+
+  handle(visitor, msg) {
+    if (!msg || typeof msg !== 'object') return;
+    // Name, look and loadout belong to the visitor, so they carry over from room to room.
+    if (msg.t === 'name') visitor.name = cleanName(msg.name) || visitor.name;
+    else if (msg.t === 'skin' && isSkin(msg.id)) visitor.skin = msg.id;
+    else if (msg.t === 'loadout') visitor.loadout = validateLoadout(msg.loadout);
+
+    if (msg.t === 'create') {
+      if (!visitor.room) this.enter(visitor, this.open());
+    } else if (msg.t === 'join') {
+      const room = this.rooms.get(String(msg.code));
+      if (visitor.room) return;
+      if (room) this.enter(visitor, room);
+      else visitor.send({ t: 'error', code: 'noRoom' });
+    } else if (msg.t === 'leave') {
+      if (!visitor.room) return;
+      this.exit(visitor);
+      visitor.send({ t: 'left' });
+      visitor.send({ t: 'rooms', rooms: this.summary() });
+    } else {
+      visitor.room?.handle(visitor.client, msg);
+    }
+    this.announce();
+  }
+
+  open() {
+    let code;
+    do code = String(1000 + Math.floor(Math.random() * 9000));
+    while (this.rooms.has(code));
+    const room = new Room(code);
+    this.rooms.set(code, room);
+    return room;
+  }
+
+  enter(visitor, room) {
+    visitor.room = room;
+    visitor.client = room.join(visitor.send, { name: visitor.name, skin: visitor.skin, loadout: visitor.loadout });
+  }
+
+  exit(visitor) {
+    const room = visitor.room;
+    if (!room) return;
+    room.leave(visitor.client);
+    if (!room.clients.size) this.rooms.delete(room.code);
+    visitor.room = null;
+    visitor.client = null;
+  }
+
+  summary() {
+    return [...this.rooms.values()].map((room) => {
+      const host = room.host();
+      return { code: room.code, host: host?.name ?? '', hostNumber: host?.id ?? 0, people: room.clients.size, seats: room.slots.length, mode: room.mode, phase: room.phase };
+    });
+  }
+
+  // Tells visitors who are still choosing a room whenever the list has changed.
+  announce() {
+    const rooms = this.summary();
+    const key = JSON.stringify(rooms);
+    if (key === this.listed) return;
+    this.listed = key;
+    for (const visitor of this.visitors) if (!visitor.room) visitor.send({ t: 'rooms', rooms });
+  }
+
+  // Call at TICK_RATE.
+  tick() {
+    for (const room of this.rooms.values()) room.tick();
+    // Matches start and end inside rooms, so the list is re-checked now and then.
+    if (++this.ticks % LIST_EVERY_TICKS === 0) this.announce();
   }
 }

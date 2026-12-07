@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>3D 法术竞技场</title>
+  <title>3D Spell Arena</title>
   <link rel="stylesheet" href="/client/style.css">
   <script type="importmap">
     { "imports": {
@@ -31,41 +31,82 @@
     </div>
     <div id="hud-banner"></div>
     <div id="hud-loadouts" hidden></div>
-    <div id="hud-lock" hidden>点击画面锁定鼠标（Esc 释放，方向键也可转视角）</div>
+    <div id="hud-lock" hidden data-i18n="hud.lock"></div>
     <div id="hud-result" hidden>
       <div id="result-text"></div>
       <div class="buttons">
-        <button id="again">再来一局</button>
-        <button id="reselect">重新选装</button>
+        <button id="again" data-i18n="hud.again"></button>
+        <button id="reselect" data-i18n="hud.reselect"></button>
       </div>
+      <button id="quit-room" class="link" data-i18n="room.leave"></button>
     </div>
   </div>
 
-  <div id="lobby">
+  <div id="menu" class="screen">
+    <div class="panel narrow">
+      <h1 class="title" data-i18n="app.title"></h1>
+      <p id="conn"></p>
+      <button id="menu-play" class="big" data-i18n="menu.play"></button>
+      <button id="menu-settings" class="big quiet" data-i18n="menu.settings"></button>
+    </div>
+  </div>
+
+  <div id="settings" class="screen" hidden>
     <div class="panel">
-      <h1>3D 法术竞技场 <small id="conn">连接中…</small></h1>
-      <p id="lan-hint"></p>
+      <h1 data-i18n="settings.title"></h1>
+      <label class="row"><span data-i18n="settings.language"></span> <select id="language"></select></label>
+      <label class="row"><span data-i18n="settings.name"></span> <input id="name" maxlength="16" autocomplete="off" data-i18n-placeholder="settings.namePlaceholder"></label>
+      <label class="row"><span data-i18n="settings.sensitivity"></span> <input id="sensitivity" type="range" min="0.3" max="3" step="0.1"> <b id="sensitivity-n"></b></label>
+      <label class="row"><span data-i18n="settings.volume"></span> <input id="volume" type="range" min="0" max="1" step="0.05"> <b id="volume-n"></b></label>
+      <h2><span data-i18n="settings.keys"></span> <button id="reset-keys" class="link" data-i18n="settings.reset"></button></h2>
+      <p class="keys-help" data-i18n="settings.keysHint"></p>
+      <div id="bindings"></div>
+      <p class="keys-help" data-i18n="settings.fixed"></p>
       <p id="fracture-status"></p>
+      <button id="settings-back" class="big quiet" data-i18n="common.back"></button>
+    </div>
+  </div>
+
+  <div id="play" class="screen" hidden>
+    <div class="panel narrow">
+      <h1 data-i18n="play.title"></h1>
+      <button id="create-room" class="big" data-i18n="play.create"></button>
+      <h2 data-i18n="play.join"></h2>
+      <div class="row">
+        <input id="join-code" maxlength="4" inputmode="numeric" autocomplete="off" data-i18n-placeholder="play.codePlaceholder">
+        <button id="join-room" data-i18n="play.joinButton"></button>
+      </div>
+      <p id="play-error"></p>
+      <div id="rooms"></div>
+      <button id="play-back" class="big quiet" data-i18n="common.back"></button>
+    </div>
+  </div>
+
+  <div id="lobby" class="screen" hidden>
+    <div class="panel">
+      <h1><span data-i18n="room.title"></span> <b id="room-code"></b> <button id="leave-room" class="link" data-i18n="room.leave"></button></h1>
+      <p id="lan-hint"></p>
 
       <div id="slots"></div>
       <p id="role"></p>
 
-      <label class="row">昵称 <input id="name" maxlength="16" autocomplete="off"></label>
-
-      <h2>模式 <small id="mode-note"></small></h2>
+      <h2><span data-i18n="room.mode"></span> <small id="mode-note"></small></h2>
       <div id="modes" class="chips"></div>
 
-      <h2>场地</h2>
+      <h2 data-i18n="room.stage"></h2>
       <div id="stages" class="chips"></div>
 
-      <h2>主动技能 <small>选 2 个（先选的在 Q，后选的在 E）</small></h2>
+      <h2><span data-i18n="room.look"></span> <small data-i18n="room.lookNote"></small></h2>
+      <div id="skins" class="chips"></div>
+
+      <h2><span data-i18n="room.actives"></span> <small id="actives-note"></small></h2>
       <div id="actives" class="chips"></div>
 
-      <h2>被动技能 <small>选 1 个</small></h2>
+      <h2><span data-i18n="room.passive"></span> <small data-i18n="room.passiveNote"></small></h2>
       <div id="passives" class="chips"></div>
 
-      <button id="ready" disabled>准备</button>
-      <p class="help">空位由电脑补上。WASD 移动 · Shift 奔跑 · 双击 Shift 冲刺 · 鼠标瞄准 · 左键近战 · 右键格挡 · 空格跳 · Q / E 技能 · 按住 R 治疗</p>
+      <button id="ready" disabled></button>
+      <p class="help" id="room-help"></p>
     </div>
   </div>
 

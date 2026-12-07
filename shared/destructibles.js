@@ -16,6 +16,11 @@ export const STAGE_TABLE = {
 const FALL_DAMAGE_FRACTION = 0.2;
 const RUBBLE_HALF_HEIGHT = 0.25;
 const STUMP_HALF_HEIGHT = 0.3;
+// A house storey stands while at least this share of its piers does.
+const SUPPORT_NEEDED = 0.4;
+// Wreckage at least this big (cubic metres) lands as a loose block instead of just dust.
+const BLOCK_VOLUME = 0.5;
+const REMNANT_HALF_HEIGHT = 0.08;
 
 export function finalStage(kind) {
   return STAGE_TABLE[kind].thresholds.length;
@@ -86,18 +91,80 @@ export function createWall({ x, z, axis, length, height, thickness = 0.5, hp = 3
   return finish({ kind: 'wall', x, z, axis, height, indestructible, parts });
 }
 
-// Crates are movable (swap targets) and fall when unsupported.
-export function createCrate({ x, z, size, hp = 20, swapSize = 2 }) {
+// Crates are movable (swap targets) and fall when unsupported. `look: 'rubble'` is the same
+// thing made of masonry: a loose block left behind by a wrecked building.
+export function createCrate({ x, z, size, hp = 20, swapSize = 2, look = 'crate' }) {
   const [w, h, d] = size;
   const box = { cx: 0, cy: h / 2, cz: 0, hx: w / 2, hy: h / 2, hz: d / 2 };
-  return finish({ kind: 'crate', x, z, size, swapSize, dynamic: true, vy: 0, parts: [makePart(hp, box, true)] });
+  return finish({ kind: 'crate', x, z, size, swapSize, look, dynamic: true, vy: 0, parts: [makePart(hp, box, true)] });
+}
+
+const isSlab = (part) => part.role === 'floor' || part.role === 'roof';
+
+function storeyStands(dest, level) {
+  const piers = dest.parts.filter((part) => part.piece === 'pier' && part.level === level && !part.crushed);
+  return piers.filter((part) => !isFinal(dest, part)).length >= piers.length * SUPPORT_NEEDED;
+}
+
+// The walls of a house storey can no longer carry what is above them: the storey and its
+// ceiling are crushed, and everything higher comes down one floor and takes fall damage
+// (which can bring the next storey down too).
+function collapseStorey(dest, level, yaw, out) {
+  const fh = dest.floorHeight;
+  const final = finalStage(dest.kind);
+  const fallen = [];
+  let big = 0;
+  dest.parts.forEach((part, i) => {
+    const ceiling = isSlab(part) && part.level === level + 1 && !part.crushed;
+    const contents = !isSlab(part) && part.level === level && !part.crushed;
+    if (ceiling || contents) {
+      const b = part.box;
+      // A flattened storey leaves a few loose blocks, not one per piece.
+      if (part.stage !== final && b.hx * b.hy * b.hz * 8 >= BLOCK_VOLUME && big++ % 8 === 0) {
+        out.blocks?.push({ x: dest.x + b.cx, y: dest.y + level * fh + 1, z: dest.z + b.cz, yaw });
+      }
+      part.crushed = true;
+      part.level = level;
+      part.hp = 0;
+      part.solid = false;
+      part.box = { ...b, cy: level * fh + REMNANT_HALF_HEIGHT, hy: REMNANT_HALF_HEIGHT };
+      if (part.stage !== final) {
+        part.stage = final;
+        part.yaw = yaw;
+        out.events.push({ type: 'stage', d: dest.id, p: i, stage: final });
+      }
+    } else if (part.level > level) {
+      part.level -= 1;
+      part.box.cy -= fh;
+      out.dropped?.set(i, (out.dropped.get(i) ?? 0) + fh);
+      fallen.push(i);
+    } else {
+      return;
+    }
+    out.changed.add(i);
+  });
+  dest.floors -= 1;
+  out.collapses?.push(level);
+  out.events.push({ type: 'collapse', d: dest.id, level, floors: dest.floors });
+  for (const i of fallen) damagePart(dest, i, dest.parts[i].maxHp * FALL_DAMAGE_FRACTION, yaw, out);
 }
 
 const ON_FINAL = {
-  house(dest, index) {
+  house(dest, index, yaw, out) {
     const part = dest.parts[index];
+    const b = part.box;
+    if (b.hx * b.hy * b.hz * 8 >= BLOCK_VOLUME) out.blocks?.push({ x: dest.x + b.cx, y: dest.y + b.cy, z: dest.z + b.cz, yaw });
     part.solid = false;
-    part.box = { ...part.box, cy: part.box.cy - part.box.hy + 0.08, hy: 0.08 };
+    // What is left lies on the floor the piece stood on; a broken floor panel falls to the storey below.
+    const floor = (isSlab(part) ? part.level - 1 : part.level) * dest.floorHeight;
+    part.box = { ...b, cy: floor + REMNANT_HALF_HEIGHT, hy: REMNANT_HALF_HEIGHT };
+    // A pier cannot hang in the air once the sill under it is gone.
+    if (part.piece === 'sill') {
+      dest.parts.forEach((other, i) => {
+        if (other.bay === part.bay && other.piece === 'pier') damagePart(dest, i, other.hp, yaw, out);
+      });
+    }
+    if (part.piece === 'pier' && !part.crushed && !storeyStands(dest, part.level)) collapseStorey(dest, part.level, yaw, out);
   },
   wall(dest, index) {
     const part = dest.parts[index];

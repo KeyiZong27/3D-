@@ -3,7 +3,7 @@ import { SNAPSHOT_EVERY, DT } from '/shared/constants.js';
 import { TICK_RATE } from '/shared/constants.js';
 import { CONFIG } from '/shared/config.js';
 import { BODY } from '/shared/characters.js';
-import { mixamoReady, FOOT_FLEX_LIMIT } from './mixamo.js';
+import { loadSkin, FOOT_FLEX_LIMIT } from './mixamo.js';
 
 const BOX = new THREE.BoxGeometry(1, 1, 1);
 const BALL = new THREE.SphereGeometry(1, 10, 8);
@@ -12,11 +12,19 @@ const BALL = new THREE.SphereGeometry(1, 10, 8);
 // the limb forward, negative elbow angles curl the forearm up, positive knee angles fold the shin back.
 // L is the lead (left) side of an orthodox fighting stance. Every rig implements apply(pose).
 const STANCE = {
-  bodyX: 0, lift: 0, spineX: 0.14, spineY: -0.32, headX: 0,
+  bodyX: 0, lift: 0, shift: 0, spineX: 0.14, spineY: -0.32, headX: 0,
   shLx: -0.8, shLz: 0.22, elL: -1.85,
   shRx: -0.45, shRz: -0.22, elR: -2.2,
   hipL: -0.32, knL: 0.5, hipR: 0.18, knR: 0.45,
 };
+// A low squat on both feet: the leg angles are chosen so both feet reach the ground together,
+// and the body sits back (shift) so its bulk stays over the hurtboxes despite the forward lean.
+const SQUAT = { shift: -0.18, spineX: 0.55, headX: -0.3, hipL: -1.7, knL: 2.3, hipR: -1.15, knR: 2.5 };
+// Going up: lead knee driven high, rear leg trailing, arms thrown up. Coming down: legs reaching
+// for the ground, arms out for balance. One leg stays long so the body keeps its standing height.
+const RISE = { spineX: 0.02, hipL: -1.2, knL: 1.65, hipR: 0.3, knR: 0.3, shLx: -2.5, shRx: -2.1, shLz: 0.3, shRz: -0.3, elL: -0.8, elR: -0.9 };
+const FALL = { spineX: 0.24, hipL: -0.6, knL: 0.95, hipR: -0.15, knR: 0.65, shLx: -1.1, shRx: -0.9, shLz: 0.95, shRz: -0.95, elL: -0.55, elR: -0.55 };
+const LANDING_SECONDS = 0.22;
 
 const standard = (color, extra = {}) => new THREE.MeshStandardMaterial({ color, roughness: 0.85, ...extra });
 
@@ -146,19 +154,19 @@ const MELEE = {
 };
 
 export class FighterView {
-  constructor(color) {
+  constructor(color, skin) {
     this.root = new THREE.Group();
     this.body = new THREE.Group();
     this.root.add(this.body);
     this.rig = new PrimitiveRig(color);
     this.body.add(this.rig.group);
-    mixamoReady
-      .then((mixamo) => {
+    loadSkin(skin)
+      .then((model) => {
         this.body.remove(this.rig.group);
-        this.rig = mixamo.createRig(color);
+        this.rig = model.createRig(color);
         this.body.add(this.rig.group);
       })
-      .catch((err) => console.warn('Mixamo 模型加载失败，使用备用模型：', err));
+      .catch((err) => console.warn('角色模型加载失败，使用备用模型：', err));
 
     // Guard: a curved shield in front, so a raised block reads by shape as well as pose.
     this.shield = new THREE.Mesh(
@@ -173,20 +181,23 @@ export class FighterView {
     this.debug = new THREE.Group();
     this.debug.visible = false;
     const hurtMaterial = new THREE.MeshBasicMaterial({ color: 0x35e06a, wireframe: true });
-    for (const hb of BODY.hurtboxes) {
+    this.hurtMeshes = BODY.hurtboxes.map((hb) => {
       const length = hb.y1 - hb.y0;
       const geometry = length > 0 ? new THREE.CapsuleGeometry(hb.r, length, 3, 10) : new THREE.SphereGeometry(hb.r, 10, 8);
       const mesh = new THREE.Mesh(geometry, hurtMaterial);
-      mesh.position.y = (hb.y0 + hb.y1) / 2;
       this.debug.add(mesh);
-    }
+      return mesh;
+    });
     this.hitMesh = new THREE.Mesh(BALL, new THREE.MeshBasicMaterial({ color: 0xff3030, wireframe: true }));
     this.debug.add(this.hitMesh);
     this.root.add(this.debug);
 
     this.state = null;
     this.speed = 0;
-    this.airborne = false;
+    this.climb = 0;
+    // Off the ground for real (a jump or a drop), as opposed to the small hops of walking downstairs.
+    this.aloft = false;
+    this.landing = 0;
     // The local fighter turns with the mouse immediately instead of waiting for the server echo.
     this.viewYaw = null;
     this.viewPitch = null;
@@ -197,14 +208,22 @@ export class FighterView {
   setState(state, snap) {
     if (this.state && !snap) {
       this.speed = Math.hypot(state.x - this.state.x, state.z - this.state.z) / (SNAPSHOT_EVERY * DT);
-      this.airborne = Math.abs(state.y - this.state.y) > 0.02;
+      const before = this.climb;
+      this.climb = (state.y - this.state.y) / (SNAPSHOT_EVERY * DT);
+      // Touching down from a real fall: the legs give for a moment. The last interval may be
+      // mostly ground contact, so the one before it counts too.
+      if (this.aloft && !state.air && Math.min(before, this.climb) < -3) this.landing = 1;
+      if (!state.air) this.aloft = false;
+      else if (this.climb > 1 || this.climb < -4) this.aloft = true;
     }
     this.state = state;
     if (snap) {
       this.root.position.set(state.x, state.y, state.z);
       this.root.rotation.y = state.yaw;
       this.speed = 0;
-      this.airborne = false;
+      this.climb = 0;
+      this.aloft = false;
+      this.landing = 0;
       this.pose = { ...STANCE };
     }
   }
@@ -219,8 +238,8 @@ export class FighterView {
   }
 
   targetPose(s, time) {
-    const p = { ...STANCE };
-    const stride = Math.sin(time * 11) * Math.min(1, this.speed / 5);
+    const p = { ...STANCE, ...(s.crouch && s.st !== 'ko' ? SQUAT : null) };
+    const stride = Math.sin(time * 11) * Math.min(1, this.speed / 5) * (s.crouch ? 0.6 : 1);
     const step = () => {
       p.hipL += 0.6 * stride;
       p.hipR -= 0.6 * stride;
@@ -252,7 +271,13 @@ export class FighterView {
       step();
       return { ...p, spineX: 0.2, spineY: 0, shLx: -1.45, shRx: -1.45, shLz: 0.12, shRz: -0.12, elL: -0.15, elR: -0.15 };
     }
-    if (this.airborne) return { ...p, hipL: -0.9, knL: 1.4, hipR: -0.4, knR: 1.2, shLz: 0.5, shRz: -0.5 };
+    if (this.aloft) {
+      // A crouched jump stays tucked: that is all the low hitbox leaves room for.
+      if (s.crouch) return p;
+      const rising = Math.min(1, Math.max(0, (this.climb + 2) / 4));
+      for (const key in RISE) p[key] = FALL[key] + (RISE[key] - FALL[key]) * rising;
+      return p;
+    }
     step();
     // Lean into a run; a sprint leans further.
     p.spineX += 0.06 * Math.min(1, this.speed / 5) + 0.22 * Math.min(1, Math.max(0, this.speed - 5.5) / 2);
@@ -264,7 +289,8 @@ export class FighterView {
     if (s.st === 'melee') return { name: 'light', once: true, seconds: CONFIG.melee.interval, restart: s.af <= SNAPSHOT_EVERY };
     if (s.st === 'ko') return { name: 'ko', once: true };
     if (s.st === 'block' || s.st === 'heal' || s.st === 'siphon') return { name: s.st };
-    if (this.airborne) return { name: 'jump' };
+    if (s.crouch) return { name: 'crouch' };
+    if (this.aloft) return { name: 'jump' };
     return { name: this.speed > 0.5 ? 'walk' : 'idle' };
   }
 
@@ -281,6 +307,14 @@ export class FighterView {
     }
 
     const target = this.targetPose(s, time);
+    this.landing = Math.max(0, this.landing - dt / LANDING_SECONDS);
+    if (this.landing > 0 && s.st !== 'ko') {
+      target.hipL -= 0.55 * this.landing;
+      target.knL += 1.0 * this.landing;
+      target.hipR -= 0.5 * this.landing;
+      target.knR += 1.0 * this.landing;
+      target.spineX += 0.25 * this.landing;
+    }
     const blend = 1 - Math.exp(-dt * (s.st === 'melee' ? 45 : 20));
     for (const key in target) this.pose[key] += (target[key] - this.pose[key]) * blend;
 
@@ -288,19 +322,28 @@ export class FighterView {
     // A supplied clip animates the whole body itself, including falling over.
     this.body.rotation.x = clipDriven ? 0 : this.pose.bodyX;
     this.body.position.y = clipDriven ? 0 : this.pose.lift;
+    this.body.position.z = clipDriven ? 0 : this.pose.shift;
     if (!clipDriven) this.rig.apply(this.pose);
 
     this.shieldFlash = Math.max(0, this.shieldFlash - dt * 5);
+    const stance = s.crouch ? BODY.crouch : 1;
+    this.shield.position.y = 1.05 * stance;
+    this.shield.scale.y = stance;
     // A broken guard shows as a flickering red shield until it can be raised again.
     this.shield.visible = s.st === 'block' || this.shieldFlash > 0 || s.broken;
     this.shield.material.color.set(s.broken ? 0xff4a3a : 0x9fd8ff);
     this.shield.material.opacity = s.broken ? 0.12 + 0.12 * Math.sin(time * 18) : 0.25 + this.shieldFlash * 0.6;
 
+    BODY.hurtboxes.forEach((hb, i) => {
+      const span = hb.y1 - hb.y0 + hb.r * 2;
+      this.hurtMeshes[i].position.y = ((hb.y0 + hb.y1) / 2) * stance;
+      this.hurtMeshes[i].scale.y = ((hb.y1 - hb.y0) * stance + hb.r * 2) / span;
+    });
     this.hitMesh.visible = s.st === 'melee' && s.af >= MELEE.start && s.af < MELEE.end;
     if (this.hitMesh.visible) {
       const pitch = this.viewPitch ?? s.pitch;
       this.hitMesh.scale.setScalar(CONFIG.melee.radius);
-      this.hitMesh.position.set(0, 1.3 + Math.sin(pitch) * CONFIG.melee.reach, Math.cos(pitch) * CONFIG.melee.reach);
+      this.hitMesh.position.set(0, BODY.shoulder * stance + Math.sin(pitch) * CONFIG.melee.reach, Math.cos(pitch) * CONFIG.melee.reach);
     }
   }
 }

@@ -1,4 +1,4 @@
-import { BODY } from './characters.js';
+import { BODY, heightOf } from './characters.js';
 
 // Geometry queries over the current scene. Movement, bolts, magnets, siphon line of sight and
 // swap targeting all go through these, so they always agree on what is solid right now.
@@ -14,7 +14,7 @@ export function boxOf(dest, part) {
 }
 
 export function bodyBox(p) {
-  return { x0: p.x - BODY.radius, x1: p.x + BODY.radius, y0: p.y, y1: p.y + BODY.height, z0: p.z - BODY.radius, z1: p.z + BODY.radius };
+  return { x0: p.x - BODY.radius, x1: p.x + BODY.radius, y0: p.y, y1: p.y + heightOf(p), z0: p.z - BODY.radius, z1: p.z + BODY.radius };
 }
 
 // Segment from `a` along `d` (full delta) against a box. Returns the entry/exit fractions and
@@ -84,10 +84,16 @@ export function raycast(world, origin, dir, maxDist, { minDist = 0, players = []
 
 const overlaps = (a, b) => a.x0 < b.x1 - EPS && a.x1 > b.x0 + EPS && a.y0 < b.y1 - EPS && a.y1 > b.y0 + EPS && a.z0 < b.z1 - EPS && a.z1 > b.z0 + EPS;
 
+// True when no solid overlaps the box. Arena bounds and fighters are not considered.
+export function boxClear(world, box, ignoreDest = -1) {
+  for (const [, , solid] of solids(world, ignoreDest)) if (overlaps(box, solid)) return false;
+  return true;
+}
+
 // True when the box touches no solid, no listed fighter, and lies inside the arena.
 export function boxFree(world, box, { ignoreDest = -1, players = [] } = {}) {
   if (box.x0 < -world.half || box.x1 > world.half || box.z0 < -world.half || box.z1 > world.half) return false;
-  for (const [, , solid] of solids(world, ignoreDest)) if (overlaps(box, solid)) return false;
+  if (!boxClear(world, box, ignoreDest)) return false;
   for (const player of players) if (overlaps(box, bodyBox(player))) return false;
   return true;
 }

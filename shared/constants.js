@@ -13,8 +13,9 @@ export const BTN = {
   HEAL: 32,
   SPRINT: 64,
   DASH: 128,
+  CROUCH: 256,
 };
-export const BTN_MASK = 255;
+export const BTN_MASK = 511;
 export const MAX_PITCH = 1.3;
 
 export const DEFAULT_PORT = 3000;

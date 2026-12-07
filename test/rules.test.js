@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 import { CONFIG, magnetPower } from '../shared/config.js';
 import { STAGES } from '../shared/stages.js';
 import { validateLoadout } from '../shared/skills.js';
+import { COUNTDOWN_TICKS, TICK_RATE } from '../shared/constants.js';
+import { Match } from '../shared/sim.js';
+import { eyeOf, aimAt, magnetSpot } from '../shared/aim.js';
+import { isFinal } from '../shared/destructibles.js';
 import { BTN, loadout, run, place, hold, tap, duel, events, near } from './helpers.js';
 
 const ground = (x, z) => ({ x, y: 0, z });
@@ -68,6 +72,45 @@ test('dash covers its distance in the held direction, forward when standing stil
   tap(match, 0, BTN.DASH, ahead);
   run(match, 0.5);
   assert.ok(near(a.x - from.x, CONFIG.dash.distance, 0.1), 'no direction held: straight ahead, towards the aim');
+});
+
+test('a jump is high enough to land on top of a one-metre crate', () => {
+  const match = duel();
+  const a = match.players[0];
+  const crate = match.destructibles.find((d) => d.kind === 'crate' && d.x === -9 && d.z === -5);
+  place(a, -10.3, -5);
+  const ahead = { x: -5, y: 1.1, z: -5 };
+  hold(match, 0, { f: 1, btn: BTN.JUMP, at: ahead });
+  run(match, 0.3);
+  hold(match, 0, { at: ahead });
+  run(match, 0.7);
+  assert.equal(a.y, crate.size[1]);
+  assert.ok(Math.abs(a.x - crate.x) < 0.85, `standing on it, at x=${a.x.toFixed(2)}`);
+});
+
+test('crouching halves the walking pace, sprint or not, and ducks under a shot at head height', () => {
+  const match = duel({ gap: 12 });
+  const [a, b] = match.players;
+  hold(match, 0, { f: 1, btn: BTN.CROUCH | BTN.SPRINT });
+  const x = a.x;
+  run(match, 1);
+  assert.equal(a.crouching, true);
+  assert.ok(near(a.x - x, CONFIG.move.speed * CONFIG.move.crouchFactor, 0.01));
+  hold(match, 0);
+  match.step();
+  assert.equal(a.crouching, false, 'stands back up on release');
+
+  const head = { x: b.x, y: 1.6, z: b.z };
+  hold(match, 1, { btn: BTN.CROUCH });
+  match.step();
+  tap(match, 0, BTN.SKILL1, head);
+  while (match.bolts.length) match.step();
+  assert.equal(b.hp, CONFIG.hp, 'the bolt passes overhead');
+  hold(match, 1);
+  run(match, CONFIG.bolt.cooldown);
+  tap(match, 0, BTN.SKILL1, head);
+  while (match.bolts.length) match.step();
+  assert.equal(b.hp, CONFIG.hp - CONFIG.bolt.damage, 'standing, the same shot lands');
 });
 
 test('a dash stops at a wall and interrupts healing', () => {
@@ -205,17 +248,38 @@ test('a bolt interrupts healing: no more health or mana changes hands', () => {
   assert.ok(a.mp < CONFIG.mp);
 });
 
-test('healing, blocking and attacking exclude each other', () => {
+test('healing carries on behind a raised guard; swinging still cancels it', () => {
   const match = duel();
   const a = match.players[0];
   a.hp = 50;
   hold(match, 0, { btn: BTN.HEAL | BTN.BLOCK });
-  run(match, 1.5);
-  assert.equal(a.hp, 50);
+  run(match, CONFIG.heal.windup + 1);
   assert.equal(a.blocking, true);
+  assert.ok(near(a.hp, 50 + CONFIG.heal.hpPerSec, 0.11));
+  const hp = a.hp;
   hold(match, 0, { btn: BTN.HEAL | BTN.MELEE });
   run(match, 1.5);
-  assert.equal(a.hp, 50, 'swinging keeps cancelling the heal');
+  assert.equal(a.hp, hp, 'swinging keeps cancelling the heal');
+});
+
+test('a blocked blow leaves the heal running; only one that takes health interrupts it', () => {
+  const match = duel({ gap: 1.2 });
+  const b = match.players[1];
+  b.hp = 50;
+  hold(match, 1, { btn: BTN.HEAL | BTN.BLOCK });
+  run(match, CONFIG.heal.windup + 0.2);
+  tap(match, 0, BTN.MELEE);
+  run(match, 0.3);
+  assert.equal(b.balance, CONFIG.balance - CONFIG.melee.balanceCost, 'the guard took it');
+  assert.ok(b.heal.t > CONFIG.heal.windup * TICK_RATE, 'still healing');
+
+  hold(match, 1, { btn: BTN.HEAL | BTN.BLOCK, at: ground(20, -7.5) });
+  run(match, CONFIG.melee.interval);
+  const hp = b.hp;
+  tap(match, 0, BTN.MELEE);
+  run(match, 0.2);
+  assert.ok(b.hp < hp, 'struck from behind');
+  assert.ok(b.heal.t < CONFIG.heal.windup * TICK_RATE, 'back to the wind-up');
 });
 
 // ---- 2. magnet life cycle -------------------------------------------------------------------
@@ -250,10 +314,10 @@ test('charge counts from the second ball: waiting on the first adds nothing', ()
   assert.ok(near(CONFIG.hp - b.hp, CONFIG.magnet.baseDamage, 0.2));
 });
 
-test('power grows with charge time and has no cap', () => {
+test('power keeps growing with charge time for as long as the balls stay apart', () => {
   const blast = (seconds) => {
     const match = duel({ a: MAGNET, gap: 6 });
-    throwPair(match, ground(-8, -7.5), ground(-6, -7.5));
+    throwPair(match, ground(-10.5, -7.5), ground(-3.5, -7.5));
     run(match, seconds);
     const [result] = detonate(match);
     return { r: result.r, damage: CONFIG.hp - match.players[1].hp };
@@ -349,6 +413,16 @@ test('a solid wall shields a fighter from the blast; the open side is hit and ca
   assert.ok(near(CONFIG.balance - b.balance, magnetPower(4).damage, 0.2), 'blocking a blast costs balance equal to its damage');
 });
 
+test('a blast hurts everyone in reach, the fighter who set it off included', () => {
+  const match = duel({ a: MAGNET, gap: 6 });
+  const [a, b] = match.players;
+  throwPair(match, ground(-10.5, -7.5), ground(-8.5, -7.5));
+  place(a, -9.5, -6.8);
+  assert.equal(detonate(match)[0].type, 'explode');
+  assert.ok(near(CONFIG.hp - a.hp, CONFIG.magnet.baseDamage, 0.2), 'standing by its own magnets');
+  assert.equal(b.hp, CONFIG.hp, 'the enemy was out of reach');
+});
+
 test('a ball on a wall that gets demolished drops to the ground', () => {
   const match = duel({ a: MAGNET });
   const [a, b] = match.players;
@@ -361,6 +435,85 @@ test('a ball on a wall that gets demolished drops to the ground', () => {
   match.damageStructure(wall, ball.attach.index, CONFIG.wallSegmentHp, 0);
   assert.equal(a.mag.balls[0].y, CONFIG.magnet.ballRadius);
   assert.equal(a.mag.balls[0].attach, null);
+});
+
+test('balls swell while charging and go off by themselves the moment they touch', () => {
+  const match = duel({ a: MAGNET, gap: 6 });
+  const [a, b] = match.players;
+  const gap = 1.2;
+  throwPair(match, ground(-7.6, -7.5), ground(-7.6 + gap, -7.5));
+  const touchAt = (gap / 2 - CONFIG.magnet.ballRadius) / CONFIG.magnet.ballGrowth;
+  run(match, touchAt / 2);
+  const [first, second] = a.mag.balls;
+  assert.ok(near(first.r, magnetPower(touchAt / 2).ballRadius, 0.01) && first.r === second.r, 'both grew');
+  assert.ok(near(first.y, first.r, 0.01), 'still resting on the ground, not sunk into it');
+  assert.equal(events(match, 'explode').length, 0);
+
+  run(match, touchAt / 2 + 0.1);
+  const [result] = events(match, 'explode');
+  assert.ok(result, 'no trigger press was needed');
+  assert.ok(near(result.r, magnetPower(touchAt).radius, 0.03));
+  assert.ok(near(CONFIG.hp - b.hp, magnetPower(touchAt).damage, 0.3));
+  assert.deepEqual(a.mag.balls, [null, null]);
+  assert.ok(a.cd[0] > 0, 'the skill goes on cooldown as after a manual trigger');
+});
+
+test('balls can hang in the air, where a bolt aimed at one still breaks it', () => {
+  const match = duel({ a: MAGNET, gap: 6 });
+  const [a, b] = match.players;
+  tap(match, 0, BTN.SKILL1, { x: -3, y: 12, z: -9 });
+  const ball = a.mag.balls[0];
+  assert.ok(ball && ball.y > 5 && ball.attach === null, 'placed with nothing under the crosshair');
+  assert.ok(near(Math.hypot(ball.x - a.x, ball.y - eyeOf(a).y, ball.z - a.z), CONFIG.magnet.range, 0.6), 'at full range');
+  const height = ball.y;
+  run(match, 2);
+  assert.equal(a.mag.balls[0].y, height, 'it does not fall');
+
+  const shots = Math.ceil(CONFIG.magnet.ballHp / CONFIG.bolt.damage);
+  for (let shot = 0; shot < shots; shot++) {
+    assert.ok(a.mag.balls[0], 'still up before the last shot');
+    tap(match, 1, BTN.SKILL1, ball);
+    run(match, 1.5);
+  }
+  assert.equal(a.mag.balls[0], null);
+  assert.equal(events(match, 'magnetHit').length, shots - 1, 'every hit short of the last is signalled');
+  assert.equal(events(match, 'magnetBreak').length, 1);
+
+  throwPair(match, { x: -3, y: 12, z: -9 }, { x: -3, y: 12, z: -6 });
+  assert.equal(a.mag.balls.filter(Boolean).length, 2);
+  const [result] = detonate(match);
+  assert.equal(result.type, 'explode');
+  assert.ok(result.y > 5, 'the pair met in mid-air');
+  assert.equal(b.hp, CONFIG.hp, 'far above the fighter on the ground');
+});
+
+test('the placement preview, worked out from the scene and view alone, is where the ball goes', () => {
+  const match = duel({ a: MAGNET, gap: 6 });
+  const a = match.players[0];
+  const cases = [['sky', { x: -3, y: 12, z: -9 }, false], ['ground', ground(-8, -6), true], ['wall', { x: -7, y: 1, z: -1.5 }, true]];
+  for (const [name, at, onSurface] of cases) {
+    const view = aimAt(a, at);
+    const preview = magnetSpot({ destructibles: match.destructibles }, { x: a.x, y: a.y, z: a.z }, view.yaw, view.pitch);
+    tap(match, 0, BTN.SKILL1, at);
+    const ball = a.mag.balls[0];
+    assert.ok(ball && preview.clear, `${name}: placed`);
+    assert.deepEqual([preview.x, preview.y, preview.z], [ball.x, ball.y, ball.z], name);
+    assert.equal(Boolean(preview.hit), onSurface, `${name}: floating or not`);
+    a.mag.balls = [null, null];
+  }
+});
+
+test('an uncharged blast levels the house wall it reaches', () => {
+  const match = new Match({ stageId: 'city', entrants: [{ team: 0, loadout: MAGNET }, { team: 1, loadout: MAGNET }] });
+  for (let i = 0; i <= COUNTDOWN_TICKS; i++) match.step();
+  const house = match.destructibles[0];
+  const sill = house.parts.find((part) => part.role === 'wall' && part.box.cx === -4.5 && part.box.cz === 6 && part.box.cy === 0.55);
+  assert.ok(sill.solid && sill.hp > CONFIG.magnet.baseDamage);
+  place(match.players[0], house.x - 4.5, house.z + 11);
+  throwPair(match, ground(house.x - 5.5, house.z + 7), ground(house.x - 3.5, house.z + 7));
+  assert.equal(detonate(match)[0].type, 'explode');
+  assert.ok(isFinal(house, sill) && !sill.solid, 'reduced to rubble that can be walked through');
+  assert.ok(Math.cos(sill.yaw) < -0.99, 'and thrown away from the blast, into the house');
 });
 
 // ---- 3. swap legality -----------------------------------------------------------------------
@@ -452,7 +605,54 @@ test('blocking does not stop a swap', () => {
   assert.equal(match.players[0].x, -7);
 });
 
+test('swap has no range limit: a fighter seen from the far end of the yard can be traded with', () => {
+  const match = duel({ a: SWAP, gap: 23 });
+  const [a, b] = match.players;
+  tap(match, 0, BTN.SKILL1);
+  assert.equal(a.mark?.target, 1);
+  run(match, CONFIG.swap.markTime);
+  assert.deepEqual([a.x, b.x], [10, -13]);
+});
+
 // ---- 4. ranged and close exchanges ----------------------------------------------------------
+
+// Two a side on the open strip: slots 0 and 1 are teammates, slot 2 the nearest enemy.
+function squad() {
+  const kit = loadout('bolt', 'siphon');
+  const match = new Match({ stageId: 'courtyard', entrants: [0, 0, 1, 1].map((team) => ({ team, loadout: kit })) });
+  for (let i = 0; i < COUNTDOWN_TICKS; i++) match.step();
+  [[-13, -7.5], [-11.8, -7.5], [-5, -7.5], [10, 12]].forEach(([x, z], slot) => place(match.players[slot], x, z));
+  hold(match, 0);
+  match.step();
+  return match;
+}
+
+test('attacks do not tell friend from foe: a swing or a bolt hits the teammate in its way', () => {
+  const punched = squad();
+  hold(punched, 0, { btn: BTN.MELEE });
+  run(punched, CONFIG.melee.interval - 0.05);
+  assert.equal(punched.players[1].hp, CONFIG.hp - CONFIG.melee.damage);
+
+  const shot = squad();
+  const [a, mate, foe] = shot.players;
+  place(mate, -9, -7.5);
+  tap(shot, 0, BTN.SKILL1);
+  while (shot.bolts.length) shot.step();
+  assert.equal(mate.hp, CONFIG.hp - CONFIG.bolt.damage);
+  assert.equal(foe.hp, CONFIG.hp, 'the bolt stopped at the first fighter');
+  assert.equal(a.hp, CONFIG.hp, 'leaving its caster is not a hit');
+});
+
+test('a bolt hurts its own caster once it has flown clear and they get in front of it', () => {
+  const match = duel({ gap: 12 });
+  const a = match.players[0];
+  tap(match, 0, BTN.SKILL1);
+  run(match, 0.05);
+  place(a, -11, -7.5);
+  while (match.bolts.length) match.step();
+  assert.equal(a.hp, CONFIG.hp - CONFIG.bolt.damage);
+  assert.equal(match.players[1].hp, CONFIG.hp);
+});
 
 test('a bolt hits for its damage, costs balance when blocked, and is stopped by a wall', () => {
   const open = duel();
@@ -662,4 +862,48 @@ test('both fighters falling in the same step is a draw', () => {
   run(match, 0.3);
   assert.equal(match.over, true);
   assert.equal(match.winner, -1);
+});
+
+// ---- 6. overtime ----------------------------------------------------------------------------
+
+// A duel one tick before the clock runs out.
+function lastTick(options) {
+  const match = duel(options);
+  match.tick = COUNTDOWN_TICKS + CONFIG.roundSeconds * TICK_RATE - 1;
+  return match;
+}
+
+test('when the clock runs out the round goes on: everyone bleeds, and a raised guard heals instead', () => {
+  const match = lastTick({ a: loadout('bolt', 'siphon', 'regen') });
+  const [a, b] = match.players;
+  a.hp = 50;
+  b.hp = 50;
+  assert.equal(match.snapshot().overtime, false);
+  hold(match, 1, { btn: BTN.BLOCK });
+  run(match, 2);
+  assert.equal(events(match, 'overtime').length, 1, 'announced once');
+  assert.equal(match.over, false, 'no decision on points');
+  assert.ok(near(50 - a.hp, CONFIG.overtime.drainPerSec * 2, 0.1), 'bleeding, and the regen passive does not offset it');
+  assert.ok(near(b.hp - 50, CONFIG.overtime.blockHealPerSec * 2, 0.1), 'guard up: healing instead');
+  const snap = match.snapshot();
+  assert.ok(snap.overtime);
+  assert.equal(snap.time, 0);
+
+  a.hp = 0.1;
+  run(match, 0.1);
+  assert.equal(a.hp, 0);
+  assert.equal(match.over, true, 'the drain can kill');
+  assert.equal(match.winner, 1);
+});
+
+test('overtime: fighters who bleed out on the same tick draw, and the lower health falls first', () => {
+  const level = lastTick();
+  run(level, CONFIG.hp / CONFIG.overtime.drainPerSec + 1);
+  assert.equal(level.over, true);
+  assert.equal(level.winner, -1);
+
+  const behind = lastTick();
+  behind.players[1].hp = 40;
+  run(behind, 40 / CONFIG.overtime.drainPerSec + 1);
+  assert.equal(behind.winner, 0);
 });

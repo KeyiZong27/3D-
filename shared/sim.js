@@ -1,17 +1,16 @@
 import { DT, TICK_RATE, COUNTDOWN_TICKS, GRAVITY, BTN, MAX_PITCH } from './constants.js';
 import { CONFIG, magnetPower } from './config.js';
-import { BODY, hurtboxHit } from './characters.js';
+import { BODY, stanceOf, heightOf, hurtboxHit } from './characters.js';
 import { STAGES } from './stages.js';
-import { damagePart, isFinal } from './destructibles.js';
-import { boxOf, bodyBox, segmentBox, blocked, raycast, boxFree, pointInSolid, supportHeight } from './world.js';
-import { CAMERA, aimDir, eyeOf, chestOf, cameraRay } from './aim.js';
+import { damagePart, isFinal, createCrate } from './destructibles.js';
+import { boxOf, bodyBox, segmentBox, blocked, raycast, boxFree, boxClear, pointInSolid, supportHeight } from './world.js';
+import { CAMERA, AIM_RANGE, aimDir, eyeOf, chestOf, cameraRay, magnetSpot } from './aim.js';
 
 const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
 const round = (v) => Math.round(v * 1000) / 1000;
 const ticks = (seconds) => Math.round(seconds * TICK_RATE);
 const dist3 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
 const TOP_TOLERANCE = 0.05;
-const AIM_RANGE = 60;
 const SKILL_BUTTONS = [BTN.SKILL1, BTN.SKILL2];
 
 export class Match {
@@ -29,6 +28,7 @@ export class Match {
       yaw: spawn.yaw, pitch: 0,
       hp: CONFIG.hp, mp: CONFIG.mp, balance: CONFIG.balance,
       grounded: true,
+      crouching: false,
       input: { f: 0, s: 0, yaw: spawn.yaw, pitch: 0, btn: 0 },
       pressed: 0,
       melee: null, meleeCd: 0,
@@ -48,6 +48,8 @@ export class Match {
     this.events = [];
     this.dirtyParts = new Set();
     this.movedDests = new Set();
+    // Destructibles created during the match (rubble blocks), not yet sent to clients.
+    this.spawned = [];
     // Bumped whenever walkable space changes, so path planners know to rebuild.
     this.navVersion = 0;
   }
@@ -69,6 +71,7 @@ export class Match {
       }
       return;
     }
+    if (this.tick - COUNTDOWN_TICKS === CONFIG.roundSeconds * TICK_RATE) this.emit('overtime');
     for (const p of this.players) this.updatePlayer(p);
     this.separatePlayers();
     for (const p of this.players) this.collideWorld(p);
@@ -77,12 +80,16 @@ export class Match {
     for (const p of this.players.filter((o) => o.hp > 0)) this.resolveMelee(p);
     for (const p of this.players) if (p.hp > 0 && p.siphon) this.tickSiphon(p);
     for (const p of this.players) if (p.hp > 0 && p.mark) this.tickMark(p);
-    for (const p of this.players) if (p.mag.converging) this.tickConverge(p);
+    for (const p of this.players) this.tickMagnets(p);
     this.updateBolts();
     this.checkRoundEnd();
   }
 
   // ---- helpers -----------------------------------------------------------------------------
+
+  get overtime() {
+    return this.tick - COUNTDOWN_TICKS >= CONFIG.roundSeconds * TICK_RATE;
+  }
 
   has(p, passive) {
     return p.loadout.passive === passive;
@@ -96,6 +103,10 @@ export class Match {
     return this.players.filter((o) => o.team !== p.team && o.hp > 0);
   }
 
+  others(p) {
+    return this.players.filter((o) => o !== p && o.hp > 0);
+  }
+
   emit(type, data = {}) {
     this.events.push({ type, ...data });
   }
@@ -104,8 +115,7 @@ export class Match {
   aim(p) {
     if (p.aimTick !== this.tick) {
       const { origin, dir } = cameraRay(p);
-      const others = this.players.filter((o) => o !== p && o.hp > 0);
-      p.aimHit = raycast(this, origin, dir, AIM_RANGE, { minDist: CAMERA.back, players: others });
+      p.aimHit = raycast(this, origin, dir, AIM_RANGE, { minDist: CAMERA.back, players: this.others(p) });
       p.aimTick = this.tick;
     }
     return p.aimHit;
@@ -122,12 +132,15 @@ export class Match {
       const { btn } = p.input;
       p.yaw = p.input.yaw;
       p.pitch = clamp(p.input.pitch, -MAX_PITCH, MAX_PITCH);
+      // Standing back up needs headroom; without it the fighter stays down.
+      if (btn & BTN.CROUCH) p.crouching = true;
+      else if (p.crouching && boxClear(this, { ...bodyBox(p), y0: p.y + heightOf(p), y1: p.y + BODY.height })) p.crouching = false;
       this.updateResources(p);
       if (p.meleeCd > 0) p.meleeCd--;
       for (let i = 0; i < p.cd.length; i++) if (p.cd[i] > 0) p.cd[i]--;
       if (p.melee && ++p.melee.t >= ticks(CONFIG.melee.interval)) p.melee = null;
 
-      // Healing, blocking and siphoning are mutually exclusive; melee and skills end a heal.
+      // A heal carries on behind a raised guard; melee, skills and siphoning end it.
       const guardUp = (btn & BTN.BLOCK) !== 0 && !p.broken;
       if (!guardUp) {
         p.loadout.actives.forEach((id, i) => {
@@ -145,11 +158,11 @@ export class Match {
       p.blocking = guardUp && !p.melee;
       if (p.blocking) {
         if (!wasBlocking) p.blockStart = this.tick;
-        p.heal = null;
         this.stopSiphon(p);
       }
       this.updateHeal(p, (btn & BTN.HEAL) !== 0);
       this.applyMovement(p, pressed);
+      if (this.overtime) this.bleed(p);
     }
     if (!p.grounded) p.vy -= GRAVITY * DT;
     p.prevY = p.y;
@@ -167,13 +180,24 @@ export class Match {
     else p.balance = Math.min(CONFIG.balance, p.balance + CONFIG.balanceRegen * DT);
     if (p.broken && p.balance >= CONFIG.balanceToReraise) p.broken = false;
     const regen = CONFIG.passives.regen;
-    if (this.has(p, 'regen') && this.tick - p.lastCombat >= ticks(regen.delay)) {
+    // Overtime is never out of combat, or the passive would cancel the drain.
+    if (this.has(p, 'regen') && !this.overtime && this.tick - p.lastCombat >= ticks(regen.delay)) {
       p.hp = Math.min(CONFIG.hp, p.hp + regen.hpPerSec * DT);
     }
   }
 
+  bleed(p) {
+    const cfg = CONFIG.overtime;
+    if (p.blocking) {
+      p.hp = Math.min(CONFIG.hp, p.hp + cfg.blockHealPerSec * DT);
+      return;
+    }
+    p.hp = Math.max(0, p.hp - cfg.drainPerSec * DT);
+    if (p.hp <= 0) this.onDeath(p);
+  }
+
   updateHeal(p, wanted) {
-    if (!wanted || p.blocking || p.melee || p.siphon || p.hp >= CONFIG.hp || p.mp <= 0) {
+    if (!wanted || p.melee || p.siphon || p.hp >= CONFIG.hp || p.mp <= 0) {
       p.heal = null;
       return;
     }
@@ -190,8 +214,8 @@ export class Match {
   applyMovement(p, pressed) {
     const m = CONFIG.move;
     // Sprinting only applies when nothing else is slowing the fighter down.
-    const sprint = p.input.btn & BTN.SPRINT ? m.sprintFactor : 1;
-    const factor = p.blocking ? m.blockFactor : p.melee ? m.meleeFactor : p.heal ? m.healFactor : p.siphon ? m.siphonFactor : sprint;
+    const free = p.crouching ? m.crouchFactor : p.input.btn & BTN.SPRINT ? m.sprintFactor : 1;
+    const factor = p.heal ? m.healFactor : p.blocking ? m.blockFactor : p.melee ? m.meleeFactor : p.siphon ? m.siphonFactor : free;
     const f = clamp(p.input.f, -1, 1);
     const s = clamp(p.input.s, -1, 1);
     const len = Math.hypot(f, s);
@@ -258,7 +282,7 @@ export class Match {
     target.hp = Math.max(0, target.hp - damage);
     target.heal = null;
     this.stopSiphon(target);
-    this.emit('hit', { slot: target.slot, by: attacker.slot, x: round(target.x), y: round(target.y + BODY.chest), z: round(target.z) });
+    this.emit('hit', { slot: target.slot, by: attacker.slot, x: round(target.x), y: round(chestOf(target).y), z: round(target.z) });
     if (target.hp <= 0) this.onDeath(target);
   }
 
@@ -277,20 +301,21 @@ export class Match {
     const start = ticks(cfg.startup);
     if (p.melee.t < start || p.melee.t >= start + ticks(cfg.active)) return;
     const dir = aimDir(p.yaw, p.pitch);
-    const sphere = { x: p.x + dir.x * cfg.reach, y: p.y + 1.3 + dir.y * cfg.reach, z: p.z + dir.z * cfg.reach, r: cfg.radius };
+    const sphere = { x: p.x + dir.x * cfg.reach, y: p.y + BODY.shoulder * stanceOf(p) + dir.y * cfg.reach, z: p.z + dir.z * cfg.reach, r: cfg.radius };
     const hit = p.melee.hit;
     const eye = eyeOf(p);
 
-    for (const target of this.enemies(p)) {
+    // Attacks do not tell friend from foe: a swing lands on whoever and whatever it reaches.
+    for (const target of this.others(p)) {
       const key = `p${target.slot}`;
       if (hit.has(key) || !hurtboxHit(sphere, target) || blocked(this, eye, chestOf(target))) continue;
       hit.add(key);
       this.applyHit(target, p, { damage: cfg.damage, balanceCost: cfg.balanceCost, from: p });
     }
-    for (const owner of this.enemies(p)) {
+    for (const owner of this.players) {
       owner.mag.balls.forEach((ball, pole) => {
         const key = `m${owner.slot}:${pole}`;
-        if (!ball || hit.has(key) || dist3(ball, sphere) > sphere.r + CONFIG.magnet.ballRadius) return;
+        if (!ball || hit.has(key) || dist3(ball, sphere) > sphere.r + ball.r) return;
         hit.add(key);
         this.damageBall(owner, pole, cfg.damage);
       });
@@ -317,7 +342,7 @@ export class Match {
   castSkill(p, slot, id) {
     if (p.cd[slot] > 0) return;
     if (id === 'bolt') this.castBolt(p, slot);
-    else if (id === 'magnet') this.castMagnet(p, slot);
+    else if (id === 'magnet') this.castMagnet(p);
     else if (id === 'swap') this.castSwap(p, slot);
     else if (id === 'siphon') this.startSiphon(p, slot);
   }
@@ -336,11 +361,27 @@ export class Match {
     if (!this.pay(p, cfg.cost)) return;
     p.cd[slot] = ticks(cfg.cooldown);
     const eye = eyeOf(p);
-    const hit = this.aim(p);
+    const hit = this.boltTarget(p);
     const range = dist3(eye, hit);
     const dir = range > 1 ? { x: (hit.x - eye.x) / range, y: (hit.y - eye.y) / range, z: (hit.z - eye.z) / range } : aimDir(p.yaw, p.pitch);
     this.bolts.push({ id: this.nextBoltId++, owner: p.slot, x: eye.x, y: eye.y, z: eye.z, dir, left: cfg.range });
     this.emit('bolt', { slot: p.slot });
+  }
+
+  // The crosshair point, or the magnet ball the crosshair rests on: a floating ball has
+  // nothing behind it to aim at, and the shot would otherwise pass beside it.
+  boltTarget(p) {
+    const { origin, dir } = cameraRay(p);
+    let best = this.aim(p);
+    for (const other of this.players) {
+      for (const ball of other.mag.balls) {
+        if (!ball) continue;
+        const along = (ball.x - origin.x) * dir.x + (ball.y - origin.y) * dir.y + (ball.z - origin.z) * dir.z;
+        const onRay = { x: origin.x + dir.x * along, y: origin.y + dir.y * along, z: origin.z + dir.z * along };
+        if (along > CAMERA.back && along < best.dist && dist3(ball, onRay) <= ball.r) best = { x: ball.x, y: ball.y, z: ball.z, dist: along };
+      }
+    }
+    return best;
   }
 
   updateBolts() {
@@ -361,13 +402,15 @@ export class Match {
       for (const k of [0.5, 1]) {
         if (wall && wall.enter < k) break;
         const sphere = { x: bolt.x + d.x * k, y: bolt.y + d.y * k, z: bolt.z + d.z * k, r: cfg.radius };
-        for (const target of this.enemies(owner)) {
-          if (!hurtboxHit(sphere, target)) continue;
+        // A bolt starts inside its caster; once it has flown clear it can hit them like anyone else.
+        if (!bolt.armed && !hurtboxHit(sphere, owner)) bolt.armed = true;
+        for (const target of this.players) {
+          if (target.hp <= 0 || (target === owner && !bolt.armed) || !hurtboxHit(sphere, target)) continue;
           this.applyHit(target, owner, { damage: cfg.damage, balanceCost: cfg.balanceCost, from: bolt });
           return false;
         }
-        for (const other of this.enemies(owner)) {
-          const pole = other.mag.balls.findIndex((ball) => ball && dist3(ball, sphere) <= sphere.r + CONFIG.magnet.ballRadius);
+        for (const other of this.players) {
+          const pole = other.mag.balls.findIndex((ball) => ball && dist3(ball, sphere) <= sphere.r + ball.r);
           if (pole < 0) continue;
           this.damageBall(other, pole, cfg.damage);
           return false;
@@ -387,36 +430,75 @@ export class Match {
   }
 
   // Magnet key: place the missing ball(s), then trigger. Ignored while a pair is converging.
-  castMagnet(p, slot) {
+  castMagnet(p) {
     const cfg = CONFIG.magnet;
     const mag = p.mag;
     if (mag.converging) return;
     const pole = mag.balls.indexOf(null);
     if (pole < 0) {
-      const charge = (this.tick - mag.chargeStart) / TICK_RATE;
       const [a, b] = mag.balls;
-      a.attach = null;
-      b.attach = null;
-      mag.converging = { t: 0, charge, slot, mid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, z: (a.z + b.z) / 2 } };
+      for (const ball of mag.balls) {
+        ball.attach = null;
+        ball.n = null;
+      }
+      mag.converging = { t: 0, charge: this.chargeOf(mag), mid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, z: (a.z + b.z) / 2 } };
       p.heal = null;
       this.emit('converge', { slot: p.slot });
       return;
     }
-    // Balls stick to the ground or wall under the crosshair, never to fighters.
-    const { origin, dir } = cameraRay(p);
-    const hit = raycast(this, origin, dir, AIM_RANGE, { minDist: CAMERA.back });
-    if (hit.type === 'none') return;
-    const r = cfg.ballRadius;
-    const spot = { x: hit.x + hit.nx * r, y: hit.y + hit.ny * r, z: hit.z + hit.nz * r };
-    const eye = eyeOf(p);
+    const spot = magnetSpot(this, p);
     const other = mag.balls[1 - pole];
-    if (dist3(eye, spot) > cfg.range || blocked(this, eye, spot)) return;
+    if (!spot.clear) return;
     if (other && dist3(other, spot) < cfg.minSeparation) return;
     if (!this.pay(p, cfg.cost)) return;
-    mag.balls[pole] = { ...spot, hp: cfg.ballHp, attach: hit.type === 'part' ? { dest: hit.dest.id, index: hit.index } : null };
+    const { hit } = spot;
+    mag.balls[pole] = {
+      x: spot.x, y: spot.y, z: spot.z, r: cfg.ballRadius, hp: cfg.ballHp,
+      // Surface normal the ball rests against; null while it floats.
+      n: hit ? { x: hit.nx, y: hit.ny, z: hit.nz } : null,
+      attach: hit?.type === 'part' ? { dest: hit.dest.id, index: hit.index } : null,
+    };
     // Charge runs from the moment the pair is complete, however long the first ball waited.
     if (other) mag.chargeStart = this.tick;
     this.emit('magnet', { slot: p.slot });
+  }
+
+  // Seconds the pair has been charging (frozen once it is triggered).
+  chargeOf(mag) {
+    if (mag.converging) return mag.converging.charge;
+    return mag.chargeStart < 0 ? 0 : (this.tick - mag.chargeStart) / TICK_RATE;
+  }
+
+  // Balls swell with the charge, and a pair that grows into contact goes off by itself.
+  tickMagnets(p) {
+    const mag = p.mag;
+    if (mag.converging) {
+      this.tickConverge(p);
+      return;
+    }
+    const charge = this.chargeOf(mag);
+    const { ballRadius } = magnetPower(charge);
+    for (const ball of mag.balls) {
+      if (!ball) continue;
+      // A ball on a surface swells away from it rather than into it.
+      const grow = ballRadius - ball.r;
+      if (ball.n) {
+        ball.x += ball.n.x * grow;
+        ball.y += ball.n.y * grow;
+        ball.z += ball.n.z * grow;
+      }
+      ball.r = ballRadius;
+    }
+    const [a, b] = mag.balls;
+    if (a && b && this.touching(a, b)) this.detonate(p, charge);
+  }
+
+  detonate(p, charge) {
+    const [a, b] = p.mag.balls;
+    const centre = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, z: (a.z + b.z) / 2 };
+    const { radius, damage } = magnetPower(charge);
+    this.endMagnets(p, 'explode', centre, { r: round(radius) });
+    this.explode(p, centre, radius, damage);
   }
 
   tickConverge(p) {
@@ -435,28 +517,29 @@ export class Match {
       Object.assign(ball, target);
     }
     const [a, b] = mag.balls;
-    if (dist3(a, b) <= cfg.ballRadius * 2) {
-      const centre = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, z: (a.z + b.z) / 2 };
-      const { radius, damage } = magnetPower(c.charge);
-      this.endMagnets(p, 'explode', centre, { r: round(radius) });
-      this.explode(p, centre, radius, damage);
-    } else if (c.t > ticks(cfg.timeout)) {
-      this.endMagnets(p, 'fizzle', a);
-    }
+    if (this.touching(a, b)) this.detonate(p, c.charge);
+    else if (c.t > ticks(cfg.timeout)) this.endMagnets(p, 'fizzle', a);
     return undefined;
   }
 
+  // Swollen balls can overlap through a thin wall; that is not contact.
+  touching(a, b) {
+    return dist3(a, b) <= a.r + b.r && !blocked(this, a, b);
+  }
+
   endMagnets(p, event, at, extra = {}) {
-    const slot = p.mag.converging.slot;
+    const slot = p.loadout.actives.indexOf('magnet');
     p.mag = { balls: [null, null], chargeStart: -1, converging: null };
     p.cd[slot] = ticks(CONFIG.magnet.cooldown);
     this.emit(event, { slot: p.slot, x: round(at.x), y: round(at.y), z: round(at.z), ...extra });
   }
 
   explode(owner, centre, radius, damage) {
-    // Decide who is shielded by walls before the blast removes any of them.
-    const victims = this.enemies(owner).filter((target) => {
-      const nearest = { x: target.x, y: clamp(centre.y, target.y + 0.2, target.y + BODY.height - 0.2), z: target.z };
+    // Nobody in reach is spared, the owner included. Decide who is shielded by walls before
+    // the blast removes any of them.
+    const victims = this.players.filter((target) => {
+      if (target.hp <= 0) return false;
+      const nearest = { x: target.x, y: clamp(centre.y, target.y + 0.2, target.y + heightOf(target) - 0.2), z: target.z };
       return dist3(centre, nearest) <= radius + BODY.radius && !blocked(this, centre, chestOf(target));
     });
     const parts = [];
@@ -469,10 +552,15 @@ export class Match {
       }
     }
     for (const target of victims) this.applyHit(target, owner, { damage, balanceCost: damage, from: centre });
-    for (const [dest, i] of parts) this.damageStructure(dest, i, damage, 0);
-    for (const other of this.enemies(owner)) {
+    // Wreckage is thrown outwards, away from the blast.
+    for (const [dest, i] of parts) {
+      const b = dest.parts[i].box;
+      const away = Math.atan2(dest.x + b.cx - centre.x, dest.z + b.cz - centre.z);
+      this.damageStructure(dest, i, damage * CONFIG.magnet.structureFactor, away);
+    }
+    for (const other of this.players) {
       other.mag.balls.forEach((ball, pole) => {
-        if (ball && dist3(ball, centre) <= radius) this.damageBall(other, pole, damage);
+        if (ball && dist3(ball, centre) <= radius + ball.r) this.damageBall(other, pole, damage);
       });
     }
   }
@@ -480,8 +568,13 @@ export class Match {
   damageBall(owner, pole, amount) {
     const mag = owner.mag;
     const ball = mag.balls[pole];
+    // The pair may already be gone: breaking one converging ball ends both.
+    if (!ball) return;
     ball.hp -= amount;
-    if (ball.hp > 0) return;
+    if (ball.hp > 0) {
+      this.emit('magnetHit', { slot: owner.slot, x: round(ball.x), y: round(ball.y), z: round(ball.z) });
+      return;
+    }
     if (mag.converging) {
       this.endMagnets(owner, 'fizzle', ball);
       return;
@@ -494,11 +587,12 @@ export class Match {
 
   // A ball whose wall is gone drops to the ground below, or is lost if nothing valid is there.
   dropBalls(shouldDrop) {
-    const r = CONFIG.magnet.ballRadius;
     for (const p of this.players) {
       p.mag.balls.forEach((ball, pole) => {
         if (!ball || !ball.attach || !shouldDrop(ball.attach)) return;
+        const r = ball.r;
         ball.attach = null;
+        ball.n = { x: 0, y: 1, z: 0 };
         ball.y = supportHeight(this, { x0: ball.x - r, x1: ball.x + r, y0: ball.y - r, z0: ball.z - r, z1: ball.z + r }) + r;
         if (pointInSolid(this, ball)) this.damageBall(p, pole, Infinity);
       });
@@ -512,16 +606,17 @@ export class Match {
     return null;
   }
 
-  // Sight from the caster's eye, range, and room for both parties at each other's position.
+  // Sight from the caster's eye (at any distance) and room for both parties at each other's position.
   swapValid(p, target) {
-    const cfg = CONFIG.swap;
     const eye = eyeOf(p);
+    // Each party keeps its own stance, so it has to fit where the other one is.
+    const boxAt = (who, where) => bodyBox({ x: where.x, y: where.y, z: where.z, crouching: who.crouching });
     if (target.kind === 'player') {
       const t = target.player;
-      if (t.hp <= 0 || dist3(eye, chestOf(t)) > cfg.range) return false;
+      if (t.hp <= 0) return false;
       if (blocked(this, eye, chestOf(t)) && blocked(this, eye, eyeOf(t))) return false;
       const players = this.players.filter((o) => o !== p && o !== t && o.hp > 0);
-      return boxFree(this, bodyBox(t), { players }) && boxFree(this, bodyBox(p), { players });
+      return boxFree(this, boxAt(p, t), { players }) && boxFree(this, boxAt(t, p), { players });
     }
     const dest = target.dest;
     const part = dest.parts[0];
@@ -529,12 +624,11 @@ export class Match {
     const box = boxOf(dest, part);
     const centre = { x: dest.x, y: (box.y0 + box.y1) / 2, z: dest.z };
     const top = { x: dest.x, y: box.y1 - 0.05, z: dest.z };
-    if (dist3(eye, centre) > cfg.range) return false;
     if (blocked(this, eye, centre, dest.id) && blocked(this, eye, top, dest.id)) return false;
     const players = this.players.filter((o) => o !== p && o.hp > 0);
     const b = part.box;
     const crateAtCaster = { x0: p.x - b.hx, x1: p.x + b.hx, y0: p.y, y1: p.y + b.hy * 2, z0: p.z - b.hz, z1: p.z + b.hz };
-    return boxFree(this, bodyBox(dest), { ignoreDest: dest.id, players }) && boxFree(this, crateAtCaster, { ignoreDest: dest.id, players });
+    return boxFree(this, boxAt(p, dest), { ignoreDest: dest.id, players }) && boxFree(this, crateAtCaster, { ignoreDest: dest.id, players });
   }
 
   castSwap(p, slot) {
@@ -551,7 +645,7 @@ export class Match {
     }
   }
 
-  // Enemies get a short warning; breaking sight, range or the landing spot cancels the swap.
+  // Enemies get a short warning; breaking sight or the landing spot cancels the swap.
   tickMark(p) {
     const target = { kind: 'player', player: this.players[p.mark.target] };
     if (!this.swapValid(p, target)) {
@@ -639,7 +733,7 @@ export class Match {
   // ---- world -------------------------------------------------------------------------------
 
   damageStructure(dest, index, amount, yaw) {
-    const out = { changed: new Set(), events: this.events };
+    const out = { changed: new Set(), events: this.events, blocks: [], collapses: [], dropped: new Map() };
     damagePart(dest, index, amount, yaw, out);
     let opened = false;
     for (const i of out.changed) {
@@ -648,7 +742,50 @@ export class Match {
     }
     if (!opened) return;
     this.navVersion++;
+    // Balls stuck to a storey that came down ride down with it.
+    for (const p of this.players) {
+      for (const ball of p.mag.balls) {
+        if (ball?.attach?.dest === dest.id) ball.y -= out.dropped.get(ball.attach.index) ?? 0;
+      }
+    }
     this.dropBalls((attach) => attach.dest === dest.id && isFinal(dest, dest.parts[attach.index]));
+    for (const level of out.collapses) this.crush(dest, level);
+    for (const spot of out.blocks) this.spawnBlock(spot);
+  }
+
+  // Anyone inside a storey when it is flattened is hurt; a guard does not hold a building up.
+  crush(dest, level) {
+    const fh = dest.floorHeight;
+    for (const p of this.players) {
+      const inside = Math.abs(p.x - dest.x) < dest.width / 2 && Math.abs(p.z - dest.z) < dest.depth / 2;
+      if (p.hp <= 0 || !inside || p.y < level * fh - 0.1 || p.y >= (level + 1) * fh - 0.1) continue;
+      this.touch(p);
+      p.hp = Math.max(0, p.hp - CONFIG.collapseDamage);
+      p.heal = null;
+      this.stopSiphon(p);
+      this.emit('hit', { slot: p.slot, by: -1, x: round(p.x), y: round(chestOf(p).y), z: round(p.z) });
+      if (p.hp <= 0) this.onDeath(p);
+    }
+  }
+
+  // A big piece of wrecked building lands as a loose block: cover, and a swap target like a crate.
+  // It is thrown the way the blow was going, or the other way, wherever there is room.
+  spawnBlock({ x, y, z, yaw }) {
+    const cfg = CONFIG.rubble;
+    const loose = this.destructibles.filter((d) => d.look === 'rubble' && !isFinal(d, d.parts[0]));
+    if (loose.length >= cfg.max) return;
+    const block = createCrate({ x, z, size: cfg.size, hp: cfg.hp, look: 'rubble' });
+    const players = this.players.filter((p) => p.hp > 0);
+    for (const step of [0, 1, -1]) {
+      block.x = x + Math.sin(yaw) * step;
+      block.z = z + Math.cos(yaw) * step;
+      block.y = Math.max(0, y - cfg.size[1] / 2);
+      if (!boxFree(this, boxOf(block, block.parts[0]), { players })) continue;
+      block.id = this.destructibles.length;
+      this.destructibles.push(block);
+      this.spawned.push(block);
+      return;
+    }
   }
 
   updateCrates() {
@@ -672,7 +809,7 @@ export class Match {
       for (let j = i + 1; j < this.players.length; j++) {
         const a = this.players[i];
         const b = this.players[j];
-        if (a.hp <= 0 || b.hp <= 0 || a.y >= b.y + BODY.height || b.y >= a.y + BODY.height) continue;
+        if (a.hp <= 0 || b.hp <= 0 || a.y >= b.y + heightOf(b) || b.y >= a.y + heightOf(a)) continue;
         let dx = b.x - a.x;
         let dz = b.z - a.z;
         let dist = Math.hypot(dx, dz);
@@ -689,18 +826,24 @@ export class Match {
 
   collideWorld(p) {
     const r = BODY.radius;
-    let ground = 0;
+    const height = heightOf(p);
+    // Being pushed out to exactly `r` must not count as still touching (rounding either way).
+    const overlap = (b) => {
+      const dx = p.x - clamp(p.x, b.x0, b.x1);
+      const dz = p.z - clamp(p.z, b.z0, b.z1);
+      return dx * dx + dz * dz < r * r - 1e-9 ? { dx, dz, d2: dx * dx + dz * dz } : null;
+    };
+    const supports = [];
     for (const dest of this.destructibles) {
       if (Math.abs(p.x - dest.x) > dest.reach + r || Math.abs(p.z - dest.z) > dest.reach + r) continue;
       for (const part of dest.parts) {
         if (!part.solid) continue;
         const b = boxOf(dest, part);
-        const dx = p.x - clamp(p.x, b.x0, b.x1);
-        const dz = p.z - clamp(p.z, b.z0, b.z1);
-        const d2 = dx * dx + dz * dz;
-        if (d2 >= r * r) continue;
-        if (p.vy > 0 && p.prevY + BODY.height <= b.y0 + TOP_TOLERANCE && p.y + BODY.height >= b.y0) {
-          p.y = b.y0 - BODY.height;
+        const touch = overlap(b);
+        if (!touch) continue;
+        const { dx, dz, d2 } = touch;
+        if (p.vy > 0 && p.prevY + height <= b.y0 + TOP_TOLERANCE && p.y + height >= b.y0) {
+          p.y = b.y0 - height;
           p.vy = 0;
           continue;
         }
@@ -709,15 +852,15 @@ export class Match {
         if (part.role === 'stair' && p.grounded && p.vy <= 0 && b.y1 > p.prevY && b.y1 <= p.prevY + 0.22) {
           const raised = { ...p, y: b.y1 };
           if (boxFree(this, bodyBox(raised))) {
-            ground = Math.max(ground, b.y1);
+            supports.push(b);
             continue;
           }
         }
         if (p.prevY >= b.y1 - TOP_TOLERANCE) {
-          ground = Math.max(ground, b.y1);
+          supports.push(b);
           continue;
         }
-        if (p.y + BODY.height <= b.y0) continue;
+        if (p.y + height <= b.y0) continue;
         if (d2 > 1e-9) {
           const dist = Math.sqrt(d2);
           p.x += (dx / dist) * (r - dist);
@@ -732,6 +875,9 @@ export class Match {
         }
       }
     }
+    // Only what is still underfoot after the sideways pushes can hold the fighter up.
+    let ground = 0;
+    for (const b of supports) if (overlap(b)) ground = Math.max(ground, b.y1);
     if (p.y <= ground && p.vy <= 0) {
       p.y = ground;
       p.vy = 0;
@@ -744,10 +890,9 @@ export class Match {
   checkRoundEnd() {
     const health = [0, 0];
     for (const p of this.players) health[p.team] += p.hp;
-    const timeUp = this.tick - COUNTDOWN_TICKS >= CONFIG.roundSeconds * TICK_RATE;
-    if (health[0] > 0 && health[1] > 0 && !timeUp) return;
+    if (health[0] > 0 && health[1] > 0) return;
     // Both sides falling in the same step is a draw.
-    this.finish(health[0] === health[1] ? -1 : health[0] > health[1] ? 0 : 1, health[0] > 0 && health[1] > 0 ? 'time' : 'ko');
+    this.finish(health[0] === health[1] ? -1 : health[0] > health[1] ? 0 : 1, 'ko');
   }
 
   finish(winner, reason) {
@@ -761,8 +906,6 @@ export class Match {
 
   playerView(p) {
     const mag = p.mag;
-    // Seconds the pair has been charging (frozen once it is triggered).
-    const charge = mag.converging ? mag.converging.charge : mag.chargeStart < 0 ? 0 : (this.tick - mag.chargeStart) / TICK_RATE;
     const view = {
       team: p.team,
       x: round(p.x), y: round(p.y), z: round(p.z), yaw: round(p.yaw), pitch: round(p.pitch),
@@ -770,12 +913,16 @@ export class Match {
       st: p.hp <= 0 ? 'ko' : p.melee ? 'melee' : p.blocking ? 'block' : p.siphon ? 'siphon' : p.heal ? 'heal' : 'idle',
       af: p.melee?.t ?? 0,
       broken: p.broken,
+      // `heal` includes the wind-up; `healing` is health actually coming back.
+      heal: Boolean(p.heal),
       healing: Boolean(p.heal && p.heal.t > ticks(CONFIG.heal.windup)),
       siphon: p.siphon ? { target: p.siphon.target, active: p.siphon.t > ticks(CONFIG.siphon.windup) } : null,
       mark: p.mark ? p.mark.target : -1,
       cd: p.cd.map((c) => round(c / TICK_RATE)),
       dashCd: round(p.dashCd / TICK_RATE),
-      mag: { count: mag.balls.filter(Boolean).length, charge: round(charge), flying: Boolean(mag.converging) },
+      crouch: p.crouching,
+      air: !p.grounded,
+      mag: { count: mag.balls.filter(Boolean).length, charge: round(this.chargeOf(mag)), flying: Boolean(mag.converging) },
     };
     if (p.hp > 0 && p.loadout.actives.includes('swap')) {
       const target = this.swapTarget(p);
@@ -793,7 +940,7 @@ export class Match {
     const magnets = [];
     for (const p of this.players) {
       p.mag.balls.forEach((ball, pole) => {
-        if (ball) magnets.push({ o: p.slot, k: pole, x: round(ball.x), y: round(ball.y), z: round(ball.z) });
+        if (ball) magnets.push({ o: p.slot, k: pole, x: round(ball.x), y: round(ball.y), z: round(ball.z), r: round(ball.r), hp: round(ball.hp / CONFIG.magnet.ballHp) });
       });
     }
     return { magnets, bolts: this.bolts.map((b) => ({ id: b.id, o: b.owner, x: round(b.x), y: round(b.y), z: round(b.z) })) };
@@ -807,6 +954,8 @@ export class Match {
     });
     this.dirtyParts.clear();
     this.movedDests.clear();
+    const spawned = this.spawned;
+    this.spawned = [];
     const events = this.events;
     this.events = [];
     const roundTick = Math.max(0, this.tick - COUNTDOWN_TICKS);
@@ -815,8 +964,10 @@ export class Match {
       tick: this.tick,
       countdown: Math.max(0, Math.ceil((COUNTDOWN_TICKS - this.tick) / TICK_RATE)),
       time: Math.max(0, Math.ceil(CONFIG.roundSeconds - roundTick / TICK_RATE)),
+      overtime: this.overtime,
       players: this.players.map((p) => this.playerView(p)),
       ...this.entityViews(),
+      spawned,
       parts,
       moved,
       events,

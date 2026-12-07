@@ -2,9 +2,9 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { FBXLoader } from 'three/addons/loaders/FBXLoader.js';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
-import { BODY } from '/shared/characters.js';
+import { BODY, SKINS, DEFAULT_SKIN } from '/shared/characters.js';
 
-const CHARACTER_URL = '/client/assets/characters/xbot.glb';
+const CHARACTER_DIR = '/client/assets/characters';
 const ANIMATION_DIR = '/client/assets/animations';
 const CROSSFADE = 0.1;
 
@@ -20,8 +20,7 @@ const CHAIN = [
 ];
 
 const euler = (x, y, z) => new THREE.Quaternion().setFromEuler(new THREE.Euler(x, y, z));
-// Mixamo rests in a T-pose; the pose system measures arm angles from "hanging at the side".
-const ARM_DOWN = { Left: euler(0, 0, -Math.PI / 2), Right: euler(0, 0, Math.PI / 2) };
+const DOWN = new THREE.Vector3(0, -1, 0);
 
 class MixamoRig {
   constructor(asset, color) {
@@ -39,6 +38,7 @@ class MixamoRig {
       node.receiveShadow = true;
       node.frustumCulled = false;
       node.material = node.material.clone();
+      if (!asset.tinted) return;
       node.material.color.set(/joint/i.test(node.material.name) ? 0x20232b : color);
       node.material.roughness = 0.55;
     });
@@ -71,6 +71,13 @@ class MixamoRig {
     this.shin = worldPos('LeftLeg').distanceTo(worldPos('LeftFoot'));
     this.ankle = worldPos('LeftFoot').y;
     this.hipDrop = this.hipsRest.y - worldPos('LeftUpLeg').y;
+    // The pose system measures arm angles from "hanging at the side"; models rest in a T-pose
+    // or an A-pose, so the turn that brings each arm down is read off the model itself.
+    this.armDown = {};
+    for (const side of ['Left', 'Right']) {
+      const along = worldPos(`${side}ForeArm`).sub(worldPos(`${side}Arm`)).normalize();
+      this.armDown[side] = new THREE.Quaternion().setFromUnitVectors(along, DOWN);
+    }
 
     this.mixer = new THREE.AnimationMixer(this.group);
     this.clipName = null;
@@ -91,8 +98,8 @@ class MixamoRig {
     let reach = 0;
     for (const [side, s] of [['Left', 'L'], ['Right', 'R']]) {
       const upper = spine.clone().multiply(euler(p[`sh${s}x`], 0, p[`sh${s}z`]));
-      delta[`${side}Arm`] = upper.clone().multiply(ARM_DOWN[side]);
-      delta[`${side}ForeArm`] = upper.multiply(euler(p[`el${s}`], 0, 0)).multiply(ARM_DOWN[side]);
+      delta[`${side}Arm`] = upper.clone().multiply(this.armDown[side]);
+      delta[`${side}ForeArm`] = upper.multiply(euler(p[`el${s}`], 0, 0)).multiply(this.armDown[side]);
       const hip = p[`hip${s}`];
       const shin = hip + p[`kn${s}`];
       delta[`${side}UpLeg`] = euler(hip, 0, 0);
@@ -167,11 +174,27 @@ async function loadClips() {
   return clips;
 }
 
-async function load() {
-  const [gltf, clips] = await Promise.all([new GLTFLoader().loadAsync(CHARACTER_URL), loadClips()]);
-  const bounds = new THREE.Box3().setFromObject(gltf.scene);
-  const asset = { scene: gltf.scene, height: bounds.max.y - bounds.min.y, minY: bounds.min.y, clips };
-  return { clips, createRig: (color) => new MixamoRig(asset, color) };
+async function load(skin) {
+  const [gltf, clips] = await Promise.all([new GLTFLoader().loadAsync(`${CHARACTER_DIR}/${skin.file}`), clipsReady]);
+  // Wrapped so a model that faces the wrong way can be turned without touching its skeleton.
+  const scene = new THREE.Group();
+  scene.add(gltf.scene);
+  if (skin.backwards) gltf.scene.rotation.y = Math.PI;
+  const bounds = new THREE.Box3().setFromObject(scene);
+  const asset = {
+    scene, height: bounds.max.y - bounds.min.y, minY: bounds.min.y, tinted: Boolean(skin.tinted),
+    // Supplied motion files are authored for the X Bot skeleton only.
+    clips: skin.id === 'xbot' ? clips : {},
+  };
+  return { createRig: (color) => new MixamoRig(asset, color) };
 }
 
-export const mixamoReady = load();
+const clipsReady = loadClips();
+const loading = new Map();
+
+// One download per skin, shared by every fighter wearing it.
+export function loadSkin(id) {
+  const skin = SKINS[id] ?? SKINS[DEFAULT_SKIN];
+  if (!loading.has(skin.id)) loading.set(skin.id, load(skin));
+  return loading.get(skin.id);
+}

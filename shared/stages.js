@@ -111,10 +111,10 @@ function buildCourtyard() {
 }
 
 export const STAGES = {
-  courtyard: { id: 'courtyard', name: '庭院', half: 16, spawns: spawns(12, 2), build: buildCourtyard },
-  city: { id: 'city', name: '城市', half: 28, spawns: spawns(5, 2), build: buildCity },
-  wild: { id: 'wild', name: '野外', half: 28, spawns: spawns(5, 2), build: buildWild },
+  courtyard: { id: 'courtyard', half: 16, spawns: spawns(12, 2), build: buildCourtyard },
+  city: { id: 'city', half: 28, spawns: spawns(5, 2), build: buildCity },
+  wild: { id: 'wild', half: 28, spawns: spawns(5, 2), build: buildWild },
 };
 
 export const DEFAULT_STAGE = 'city';
-export const STAGE_LIST = Object.values(STAGES).map(({ id, name }) => ({ id, name }));
+export const STAGE_IDS = Object.keys(STAGES);

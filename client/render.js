@@ -1,8 +1,8 @@
 import * as THREE from 'three';
 import { CONFIG, magnetPower } from '/shared/config.js';
-import { TEAM_COLORS } from '/shared/characters.js';
+import { TEAM_COLORS, BODY } from '/shared/characters.js';
 import { finalStage } from '/shared/destructibles.js';
-import { CAMERA, cameraRay } from '/shared/aim.js';
+import { CAMERA, cameraRay, magnetSpot } from '/shared/aim.js';
 import { raycast } from '/shared/world.js';
 import { FighterView } from './fighter.js';
 import { play } from './sound.js';
@@ -624,8 +624,10 @@ class CrateView {
     this.group = new THREE.Group();
     this.move();
     const [w, h, d] = dest.size;
-    this.wood = standard(0xa9773f);
-    this.trim = new THREE.LineBasicMaterial({ color: 0x4a3018 });
+    // Loose masonry from a wrecked building is a crate in every rule; only the look differs.
+    this.masonry = dest.look === 'rubble';
+    this.wood = standard(this.masonry ? 0x9a9488 : 0xa9773f);
+    this.trim = new THREE.LineBasicMaterial({ color: this.masonry ? 0x3b3833 : 0x4a3018 });
     this.holder = new THREE.Group();
     this.group.add(this.holder);
     // Outline shown while the local fighter's crosshair is on this crate.
@@ -657,6 +659,19 @@ class CrateView {
       const edges = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.BoxGeometry(w * 1.01, h * 1.01, d * 1.01)), this.trim);
       edges.position.y = h / 2;
       this.holder.add(edges);
+      if (this.masonry) {
+        // Broken-off lumps on top, so it reads as a chunk of wall rather than a grey box.
+        const rand = rng(this.dest.id + 11);
+        for (let n = 0; n < 3; n++) {
+          const lump = new THREE.Mesh(ROCK, this.wood);
+          lump.scale.set(0.16 + rand() * 0.14, 0.1 + rand() * 0.08, 0.16 + rand() * 0.14);
+          lump.position.set((rand() - 0.5) * w * 0.6, h + 0.04, (rand() - 0.5) * d * 0.6);
+          lump.rotation.y = rand() * 3;
+          lump.castShadow = true;
+          this.holder.add(lump);
+        }
+        return;
+      }
       for (const side of [-1, 1]) {
         const slat = box(standard(0x7d5529), w * 0.12, h * 1.25, 0.03, 0, h / 2, side * (d / 2 + 0.01));
         slat.rotation.z = 0.75;
@@ -670,7 +685,7 @@ class CrateView {
       plank.rotation.y = rand() * 3;
       this.holder.add(plank);
     }
-    if (!instant) this.fx.debris(this.dest.x, this.dest.y + h / 2, this.dest.z, 0xa9773f, 10, { spread: w, speed: 4, size: 0.18 });
+    if (!instant) this.fx.debris(this.dest.x, this.dest.y + h / 2, this.dest.z, this.wood.color, 10, { spread: w, speed: 4, size: 0.18 });
   }
 
   update() {}
@@ -678,6 +693,7 @@ class CrateView {
 
 const VIEWS = { building: BuildingView, house: CityBuildingView, fixture: CityFixtureView, tree: TreeView, grass: GrassView, wall: WallView, crate: CrateView };
 const POLE_GEOMETRY = [new THREE.SphereGeometry(1, 14, 10), new THREE.OctahedronGeometry(1.15, 0)];
+const WORN_POLE = new THREE.Color(0x2a2a2e);
 const UP = new THREE.Vector3(0, 1, 0);
 
 export class Renderer {
@@ -713,6 +729,12 @@ export class Renderer {
     this.actors = new THREE.Group();
     this.scene.add(this.world, this.actors);
     this.fx = new Effects(this.scene);
+    // Faint marker where the local fighter's next magnet ball would hang in the air.
+    this.ghost = new THREE.Mesh(POLE_GEOMETRY[0], new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.3, depthWrite: false }));
+    this.ghost.scale.setScalar(CONFIG.magnet.ballRadius);
+    this.ghost.visible = false;
+    this.scene.add(this.ghost);
+    this.magnetSlot = -1;
     this.fighters = [];
     this.views = [];
     this.destructibles = [];
@@ -722,6 +744,8 @@ export class Renderer {
     this.localSlot = -1;
     this.viewYaw = 0;
     this.viewPitch = 0;
+    // Eased towards the local fighter's stance so the camera sinks into a crouch instead of snapping.
+    this.viewStance = 1;
     this.half = 16;
     this.healPuffAt = 0;
     this.healSoundAt = 0;
@@ -746,6 +770,7 @@ export class Renderer {
 
   loadStage(state, localSlot) {
     this.localSlot = localSlot;
+    this.magnetSlot = state.players[localSlot]?.loadout.actives.indexOf('magnet') ?? -1;
     this.half = state.half;
     this.disposeStreets?.();
     for (const view of this.views) view.dispose?.();
@@ -763,18 +788,20 @@ export class Renderer {
     if (state.stage !== 'city') this.world.add(grid);
     else { grid.geometry.dispose(); grid.material.dispose(); }
 
-    this.destructibles = state.destructibles;
-    this.views = this.destructibles.map((dest) => {
-      const view = new VIEWS[dest.kind](dest, this.fx);
-      this.world.add(view.group);
-      return view;
-    });
+    this.destructibles = [];
+    this.views = [];
+    for (const dest of state.destructibles) this.addDestructible(dest);
 
     this.fighters = state.players.map((p, slot) => {
       const color = TEAM_COLORS[p.team];
-      const fighter = new FighterView(color);
+      const fighter = new FighterView(color, state.skins[slot]);
       fighter.setState(p, true);
       this.actors.add(fighter.root);
+      // Textured skins do not wear the team colour, so the ground under each fighter does.
+      const teamRing = new THREE.Mesh(new THREE.RingGeometry(0.36, 0.44, 28), new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide, transparent: true, opacity: 0.85 }));
+      teamRing.rotation.x = -Math.PI / 2;
+      teamRing.position.y = 0.03;
+      fighter.root.add(teamRing);
       // Ring shown above a fighter who is being marked for a swap.
       fighter.markRing = new THREE.Mesh(new THREE.TorusGeometry(0.42, 0.05, 6, 20), new THREE.MeshBasicMaterial({ color: 0xffe14a }));
       fighter.markRing.position.y = 2.25;
@@ -805,6 +832,15 @@ export class Renderer {
 
   addStreet() {
     this.disposeStreets = addCityStreets(this.world, this.half);
+  }
+
+  // Also called mid-match, when a wrecked building leaves a loose block behind.
+  addDestructible(dest) {
+    if (this.views[dest.id]) return;
+    const view = new VIEWS[dest.kind](dest, this.fx);
+    this.world.add(view.group);
+    this.destructibles[dest.id] = dest;
+    this.views[dest.id] = view;
   }
 
   setView(yaw, pitch) {
@@ -849,6 +885,9 @@ export class Renderer {
   applySnapshot(snap) {
     this.players = snap.players;
     snap.players.forEach((p, slot) => this.fighters[slot]?.setState(p, false));
+    for (const dest of snap.spawned) this.addDestructible(dest);
+    // A flattened storey changes dozens of pieces at once: one big effect instead of one each.
+    const collapsing = new Set(snap.events.filter((e) => e.type === 'collapse').map((e) => e.d));
     for (const update of snap.parts) {
       const dest = this.destructibles[update.d];
       if (!dest) continue;
@@ -859,7 +898,7 @@ export class Renderer {
       part.solid = update.solid;
       part.box.cy = update.cy;
       part.box.hy = update.hy;
-      this.views[update.d].sync(update.p, false);
+      this.views[update.d].sync(update.p, false, collapsing.has(update.d));
     }
     for (const update of snap.moved) {
       const dest = this.destructibles[update.d];
@@ -889,6 +928,14 @@ export class Renderer {
       fx.puff(e.x, e.y + 0.3, e.z, 0x55504a, 10, { size: e.r * 0.45, spread: e.r, life: 1.1 });
     } else if (e.type === 'fizzle' || e.type === 'magnetBreak') {
       fx.puff(e.x, e.y, e.z, 0x9aa0aa, 5, { size: 0.4, spread: 0.5, life: 0.5 });
+    } else if (e.type === 'magnetHit') {
+      fx.puff(e.x, e.y, e.z, TEAM_COLORS[this.players[e.slot].team], 3, { size: 0.25, rise: 0.2, life: 0.25, spread: 0.3 });
+    } else if (e.type === 'collapse') {
+      const dest = this.destructibles[e.d];
+      const y = e.level * dest.floorHeight;
+      this.views[e.d].collapse(e.floors);
+      fx.puff(dest.x, y + 1, dest.z, 0xb7aa91, 26, { size: 2.4, spread: 13, life: 1.8, rise: 0.7 });
+      fx.debris(dest.x, y + 1.5, dest.z, 0x8f8a80, 36, { spread: 11, speed: 5, size: 0.32 });
     } else if (e.type === 'dash') {
       fx.puff(e.x, e.y + 0.9, e.z, 0xdfe8f5, 6, { size: 0.45, rise: 0.1, life: 0.35, spread: 0.7 });
     } else if (e.type === 'swap') {
@@ -956,18 +1003,23 @@ export class Renderer {
       for (const ball of balls) {
         if (!ball) continue;
         ball.mesh.position.lerp(new THREE.Vector3(ball.data.x, ball.data.y, ball.data.z), 1 - Math.exp(-dt * 40));
-        ball.mesh.scale.setScalar(CONFIG.magnet.ballRadius * pulse);
+        ball.mesh.scale.setScalar(ball.data.r * pulse);
         ball.mesh.rotation.y = time * 2;
+        // A ball that has taken hits goes dull, so it reads as close to breaking.
+        ball.mesh.material.color.set(TEAM_COLORS[p.team]).lerp(WORN_POLE, 1 - ball.data.hp);
+        ball.mesh.material.emissive.copy(ball.mesh.material.color);
         ball.mesh.material.emissiveIntensity = paired ? 0.5 + charge * 2.5 : 0.25;
       }
       fighter.blastRing.visible = Boolean(paired) && !p.mag.flying;
       if (fighter.blastRing.visible) {
         const [a, b] = balls.map((ball) => ball.data);
         const { radius } = magnetPower(p.mag.charge);
-        fighter.blastRing.position.set((a.x + b.x) / 2, 0.05, (a.z + b.z) / 2);
+        // Level with the blast centre: on the ground for a grounded pair, up in the air for a floating one.
+        fighter.blastRing.position.set((a.x + b.x) / 2, Math.max(0.05, (a.y + b.y) / 2 - a.r), (a.z + b.z) / 2);
         fighter.blastRing.scale.setScalar(radius);
       }
     });
+    this.updateGhost(local);
     if (time > this.healSoundAt && this.players.some((p) => p.healing)) {
       this.healSoundAt = time + 0.55;
       play('heal');
@@ -979,14 +1031,34 @@ export class Renderer {
     }
   }
 
-  updateCamera() {
+  // On a surface the crosshair already shows where the ball goes, so the marker is only drawn
+  // for a ball that would float. Red means the throw would be refused.
+  updateGhost(p) {
+    const me = this.fighters[this.localSlot];
+    const ready = me && p && this.magnetSlot >= 0 && p.hp > 0 && p.mag.count < 2 && !p.mag.flying && p.cd[this.magnetSlot] <= 0;
+    const at = ready ? { x: me.root.position.x, y: me.root.position.y, z: me.root.position.z, crouching: p.crouch } : null;
+    const spot = ready ? magnetSpot({ destructibles: this.destructibles }, at, this.viewYaw, this.viewPitch) : null;
+    this.ghost.visible = Boolean(spot && !spot.hit);
+    if (!this.ghost.visible) return;
+    const placed = [0, 1].map((k) => this.magnets.get(`${this.localSlot}:${k}`));
+    const other = placed.find(Boolean)?.data;
+    const tooClose = other && Math.hypot(other.x - spot.x, other.y - spot.y, other.z - spot.z) < CONFIG.magnet.minSeparation;
+    this.ghost.geometry = POLE_GEOMETRY[placed[0] ? 1 : 0];
+    this.ghost.position.set(spot.x, spot.y, spot.z);
+    this.ghost.material.color.set(spot.clear && !tooClose ? TEAM_COLORS[p.team] : 0xff5a4a);
+  }
+
+  updateCamera(dt) {
     const me = this.fighters[this.localSlot];
     if (!me) {
       this.camera.position.set(0, this.half * 1.5, this.half * 1.5);
       this.camera.lookAt(0, 0, 0);
       return;
     }
+    const stance = this.players[this.localSlot]?.crouch ? BODY.crouch : 1;
+    this.viewStance += (stance - this.viewStance) * (1 - Math.exp(-dt * 14));
     const { origin, dir } = cameraRay(me.root.position, this.viewYaw, this.viewPitch);
+    origin.y -= CAMERA.up * (1 - this.viewStance);
     // Pull the camera in along its own line of sight when a wall or the ground is behind the
     // fighter. Sliding along the view ray keeps the crosshair on exactly the same aim line.
     const pivot = { x: origin.x + dir.x * CAMERA.back, y: origin.y + dir.y * CAMERA.back, z: origin.z + dir.z * CAMERA.back };
@@ -1000,7 +1072,7 @@ export class Renderer {
     this.updateActors(dt, time);
     for (const view of this.views) view.update(dt);
     this.fx.update(dt);
-    this.updateCamera();
+    this.updateCamera(dt);
     this.renderer.render(this.scene, this.camera);
   }
 }

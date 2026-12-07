@@ -48,35 +48,42 @@ export class CityBuildingView {
       light: mat(0xffe6b0, { emissive: 0xffdca0, emissiveIntensity: 0.6 }),
     };
     this.materials.cracked.color.multiplyScalar(0.7);
-    this.parts = dest.parts.map(() => { const group = new THREE.Group(); this.group.add(group); return { group, stage: -1 }; });
+    this.parts = dest.parts.map(() => { const group = new THREE.Group(); this.group.add(group); return { group, stage: -1, fall: 0 }; });
     dest.parts.forEach((_, i) => this.sync(i, true));
     this.addDetails();
   }
 
-  sync(index, instant) {
+  // `quiet` skips the per-piece effects: a flattened storey changes dozens of pieces at once.
+  sync(index, instant, quiet = false) {
     const part = this.dest.parts[index], view = this.parts[index];
-    if (view.stage === part.stage) return;
+    const b = part.box;
+    // The height is eased in update(), so a storey that came down is seen to fall.
+    view.targetY = b.cy;
+    if (view.stage === part.stage) {
+      if (instant) view.group.position.y = b.cy;
+      return;
+    }
     const previousY = view.group.position.y;
+    const settled = instant || view.stage === -1 || part.stage === 2;
     clearFractureGeometry(view.group);
     view.stage = part.stage;
-    const b = part.box;
-    view.group.position.set(b.cx, b.cy, b.cz);
+    view.group.position.set(b.cx, settled ? b.cy : previousY, b.cz);
     const m = this.materials;
     if (part.stage === 2) {
-      // Pieces of a wall stay at their own storey, never fill the room with a cube.
+      // What is left of a piece lies on the floor it stood on, never fills the room with a cube.
       for (let n = 0; n < 5; n++) cube(view.group, m.inside,
         Math.max(0.08, b.hx * 0.3), 0.12, Math.max(0.08, b.hz * 0.3),
         (n / 4 - 0.5) * b.hx * 1.5, 0, (n % 2 - 0.5) * b.hz);
-      if (!instant) {
+      if (!instant && !quiet) {
         const fragments = fractureChunk(1, this.dest.id * 1000 + index, m.wall, m.inside);
         if (fragments) {
           // Use the actual thin-wall dimensions when emitting fractured geometry.
-          const h = Math.max(0.2, (previousY - b.cy) * 2 + 0.16);
           this.fx.wallFragments(fragments, this.dest.x + b.cx, this.dest.y + previousY,
-            this.dest.z + b.cz, b.hx * 2, h, b.hz * 2, part.yaw);
+            this.dest.z + b.cz, b.hx * 2, view.height ?? 0.2, b.hz * 2, part.yaw);
         } else this.fx.debris(this.dest.x + b.cx, previousY, this.dest.z + b.cz, this.palette.wall, 8);
       }
     } else {
+      view.height = b.hy * 2;
       let material = m[part.role] ?? m.wall;
       if (part.role === 'wall' && part.level === 0) material = m.base;
       if (part.stage === 1) material = m.cracked;
@@ -91,46 +98,71 @@ export class CityBuildingView {
       }
       if (part.role === 'stair') cube(view.group, m.metal, b.hx * 2, 0.015, 0.045, 0, b.hy + 0.008, -this.dest.front * (b.hz - 0.025));
     }
-    if (!instant) this.fx.puff(this.dest.x + b.cx, previousY, this.dest.z + b.cz, 0xb7aa91, 4, { size: 0.6, spread: 1 });
+    if (!instant && !quiet) this.fx.puff(this.dest.x + b.cx, previousY, this.dest.z + b.cz, 0xb7aa91, 4, { size: 0.6, spread: 1 });
+  }
+
+  // The decoration is laid out per storey, so it is rebuilt for the storeys that are left.
+  collapse(floors) {
+    this.dest.floors = floors;
+    this.group.remove(this.details);
+    this.details.traverse((o) => {
+      if (o.geometry && o.geometry !== CUBE) o.geometry.dispose();
+      if (o.material?.map) { o.material.map.dispose(); o.material.dispose(); }
+    });
+    this.addDetails();
   }
 
   addDetails() {
     const d = this.dest, m = this.materials, f = d.front;
-    const texture = signTexture(d.label, 'RIVERSIDE DISTRICT  ·  EST. 1986', d.tint ? '#80503c' : '#294b50');
-    this.signMaterial = new THREE.MeshStandardMaterial({ map: texture, roughness: 0.8 });
-    const sign = new THREE.Mesh(new THREE.PlaneGeometry(5.8, 1.15), this.signMaterial);
-    sign.position.set(0, 3.25, f * 6.16);
-    sign.rotation.y = f === 1 ? 0 : Math.PI;
-    this.group.add(sign);
-    // Canopy sits above the entrance, leaving 2.65m clear headroom.
-    cube(this.group, m.accent, 6.3, 0.12, 1.15, 0, 2.72, f * 6.35);
+    const group = new THREE.Group();
+    this.details = group;
+    this.group.add(group);
+    if (d.floors > 0) {
+      const texture = signTexture(d.label, 'RIVERSIDE DISTRICT  ·  EST. 1986', d.tint ? '#80503c' : '#294b50');
+      const sign = new THREE.Mesh(new THREE.PlaneGeometry(5.8, 1.15), new THREE.MeshStandardMaterial({ map: texture, roughness: 0.8 }));
+      sign.position.set(0, 3.25, f * 6.16);
+      sign.rotation.y = f === 1 ? 0 : Math.PI;
+      group.add(sign);
+      // Canopy sits above the entrance, leaving 2.65m clear headroom.
+      cube(group, m.accent, 6.3, 0.12, 1.15, 0, 2.72, f * 6.35);
+    }
     for (let level = 1; level <= d.floors; level++) {
       const y = level * d.floorHeight;
       for (const side of [-1, 1]) {
-        cube(this.group, m.trim, 12.5, 0.16, 0.38, 0, y, side * 6);
-        cube(this.group, m.trim, 0.38, 0.16, 12.5, side * 6, y, 0);
+        cube(group, m.trim, 12.5, 0.16, 0.38, 0, y, side * 6);
+        cube(group, m.trim, 0.38, 0.16, 12.5, side * 6, y, 0);
       }
     }
     // Interior details remain off the entrance and the stair approach routes.
     for (let level = 0; level < d.floors; level++) {
       const y = level * d.floorHeight;
       for (const side of [-1, 1]) {
-        cube(this.group, m.accent, 3.7, 0.012, 2.4, 2.5 * f, y + 0.012, side * 3);
-        cube(this.group, m.light, 1.8, 0.04, 0.45, 0, y + d.floorHeight - 0.24, side * 2.8);
+        cube(group, m.accent, 3.7, 0.012, 2.4, 2.5 * f, y + 0.012, side * 3);
+        cube(group, m.light, 1.8, 0.04, 0.45, 0, y + d.floorHeight - 0.24, side * 2.8);
         // Desktop books and a monitor make the upper floors read as occupied spaces.
-        cube(this.group, m.accent, 0.45, 0.12, 0.34, 3.2 * f, y + 0.97, side * 3);
-        if (level > 0) cube(this.group, m.metal, 0.65, 0.4, 0.07, 3.9 * f, y + 1.14, side * 3);
+        cube(group, m.accent, 0.45, 0.12, 0.34, 3.2 * f, y + 0.97, side * 3);
+        if (level > 0) cube(group, m.metal, 0.65, 0.4, 0.07, 3.9 * f, y + 1.14, side * 3);
       }
       const floorSign = new THREE.Mesh(new THREE.PlaneGeometry(1.4, 0.35), new THREE.MeshBasicMaterial({
         map: signTexture(`0${level + 1}  /  UP`, 'STAIRS'), side: THREE.DoubleSide,
       }));
       floorSign.position.set(-4.3 * f, y + 2.4, -5.8 * f);
       floorSign.rotation.y = f === 1 ? 0 : Math.PI;
-      this.group.add(floorSign);
+      group.add(floorSign);
     }
   }
 
-  update() {}
+  update(dt) {
+    for (const view of this.parts) {
+      const y = view.group.position.y;
+      if (y <= view.targetY) {
+        view.fall = 0;
+        continue;
+      }
+      view.fall += 30 * dt;
+      view.group.position.y = Math.max(view.targetY, y - view.fall * dt);
+    }
+  }
 
   dispose() {
     const geometry = new Set(), material = new Set(Object.values(this.materials)), textures = new Set();

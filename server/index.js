@@ -6,7 +6,7 @@ import { stat, readdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { TICK_RATE, DEFAULT_PORT } from '../shared/constants.js';
-import { Room } from './room.js';
+import { Hall } from './room.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.env.PORT) || DEFAULT_PORT;
@@ -23,6 +23,7 @@ const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
+  '.png': 'image/png',
 };
 
 function lanAddresses() {
@@ -72,11 +73,11 @@ const server = http.createServer(async (req, res) => {
   createReadStream(file).pipe(res);
 });
 
-const room = new Room();
+const hall = new Hall();
 const wss = new WebSocketServer({ server, maxPayload: 4096 });
 
 wss.on('connection', (ws) => {
-  const client = room.join((msg) => {
+  const visitor = hall.connect((msg) => {
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(msg));
   });
   ws.on('message', (data) => {
@@ -86,9 +87,9 @@ wss.on('connection', (ws) => {
     } catch {
       return;
     }
-    room.handle(client, msg);
+    hall.handle(visitor, msg);
   });
-  ws.on('close', () => room.leave(client));
+  ws.on('close', () => hall.disconnect(visitor));
   ws.on('error', () => ws.close());
 });
 
@@ -101,7 +102,7 @@ setInterval(() => {
   acc = Math.min(acc + now - last, stepMs * 5);
   last = now;
   while (acc >= stepMs) {
-    room.tick();
+    hall.tick();
     acc -= stepMs;
   }
 }, stepMs / 2);
